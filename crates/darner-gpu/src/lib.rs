@@ -344,6 +344,8 @@ pub fn ab_on_change(hook: fn(&str, bool)) {
 mod tdr;
 #[cfg(windows)]
 mod texture;
+#[cfg(windows)]
+mod sparse;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;

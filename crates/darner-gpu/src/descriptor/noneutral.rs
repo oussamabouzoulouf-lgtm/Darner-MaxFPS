@@ -77,6 +77,25 @@ fn parse_mode(v: Option<&str>) -> u8 {
     }
 }
 
+/// `DARNER_NULL_ZERO=1` (off): with `DARNER_NO_NEUTRAL` off, a slot whose view the host
+/// cannot make because it is the title's null view, a ray-tracing structure without a host
+/// structure or a multisampled view ([`Class::Null`], [`Class::Structure`],
+/// [`Class::Multisampled`]) gets a null view of its kind, which reads zeros as the console
+/// reads its null view, not the gray stand-in (0x80, alpha one half). A null descriptor:
+/// no tiny copy, nothing made. Textures still waiting for their upload keep the stand-in.
+/// RTX 4080, log 052810: in a wooded area the draws read the stand-in through their tables
+/// 130 to 390 times a frame (11-14 elsewhere), the title's null views growing from 6.2 to
+/// 76 million in the meantime, and no texture of the title's shown gray at that site; trees
+/// blinked there.
+pub(crate) fn null_zero() -> bool {
+    crate::asked_for!("DARNER_NULL_ZERO")
+}
+
+/// Whether a view of `class` reads zeros in place of the stand-in ([`null_zero`]).
+pub(crate) fn zero_for(class: Class) -> bool {
+    matches!(class, Class::Null | Class::Structure | Class::Multisampled) && null_zero()
+}
+
 pub(crate) fn on() -> bool {
     mode() > 0
 }
@@ -313,7 +332,7 @@ pub(crate) struct Counters {
     /// Why texture views were not made ([`Unmade`]).
     pub(crate) unmade: [AtomicU64; UNMADE],
     /// Tiny copies made, found in [`CACHE`] (of them, without reading: one
-    /// checked this frame), of all-zero memory, and why one could not be
+    /// read within [`RECHECK_FRAMES`]), of all-zero memory, and why one could not be
     /// made ([`NoTiny`]); zero copies of texture views by that why.
     pub(crate) tiny_made: AtomicU64,
     pub(crate) tiny_cached: AtomicU64,
@@ -599,8 +618,8 @@ pub(crate) const TINY_TEXELS: u32 = 16;
 /// The most array slices (cube faces) a tiny copy has.
 pub(crate) const MOST_SLICES: u32 = 256;
 /// The most title memory read at once for one: a single 2D texture reads
-/// only the start of its memory (its smallest levels lie there), an array
-/// all of it; else ([`gather`]) the span a slice's level lies in.
+/// only the start of its memory (its smallest levels lie there); an array,
+/// a 3D texture or an XOR mode ([`gather`]) the span a slice's level lies in.
 const MOST_READ: u64 = 1 << 20;
 /// The most title memory [`gather`] reads for one tiny copy.
 const MOST_GATHER: u64 = 4 << 20;
@@ -722,12 +741,74 @@ fn view_words(view: &View) -> Result<(crate::object::This, [u32; 10]), NoTiny> {
 }
 
 /// A tiny copy made, by what it was made of: the title memory and its
-/// description, the view's format and slices; the digest of its bytes and
-/// the frame they were last read in.
+/// description, the view's format and slices.
 type Key = (u64, [u32; 4], u32, u32, u32);
-static CACHE: Mutex<Option<std::collections::HashMap<Key, (ID3D12Resource, u64, u64)>>> = Mutex::new(None);
+
+/// A tiny copy kept ([`CACHE`]): the digest of the bytes it was made of,
+/// the frame they were last read in, and the last frame it was served.
+struct Tiny {
+    tiny: ID3D12Resource,
+    digest: u64,
+    read: u64,
+    used: u64,
+}
+
+static CACHE: Mutex<Option<std::collections::HashMap<Key, Tiny>>> = Mutex::new(None);
 static CACHE_ORDER: Mutex<std::collections::VecDeque<Key>> = Mutex::new(std::collections::VecDeque::new());
-const CACHE_MOST: usize = 512;
+
+/// A tiny copy whose bytes were read this many frames ago or fewer is served
+/// again without reading them: a slot waits a few frames to a few seconds
+/// and every look at it asked for its tiny copy, each look reading,
+/// detiling and hashing up to 1 MiB of title memory (4 MiB gathered) before
+/// the cache was even asked. With `DARNER_NO_NEUTRAL=2` (logs of
+/// 2026-12-02, RTX 4080): 214,642 made and 482,508 found made in 8 minutes,
+/// 839 s of the recording threads in all, 5.7 fps against about 30. A
+/// stand-in that lags its texture's streaming by a second is still a
+/// stand-in.
+const RECHECK_FRAMES: u64 = 30;
+
+/// A copy served this recently is not the one let go when the cache is
+/// full ([`keep_within`]), as long as an older one can go instead.
+const USED_LATELY_FRAMES: u64 = 120;
+
+/// The most tiny copies kept (`DARNER_TINY_CACHE`, 2,048 unless set, 512 to
+/// 65,536). Slots that show one keep it alive beyond that. Each is a
+/// committed texture in the PC's memory (64 KiB at least), so 2,048 hold
+/// about 128 MB at most. 512 (the earlier bound) was let go and made again
+/// over and over: thousands of slots wait at once in a dense scene.
+fn cache_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("DARNER_TINY_CACHE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(2048, |n| n.clamp(512, 65_536))
+    })
+}
+
+/// Lets go of the oldest entries of `order` past `most`; one served within
+/// [`USED_LATELY_FRAMES`] of `frame` goes to the back instead, at most
+/// `spins` times, then the oldest go whatever their use. Returns the keys
+/// let go.
+fn keep_within<K: Copy>(
+    order: &mut std::collections::VecDeque<K>,
+    most: usize,
+    frame: u64,
+    mut spins: usize,
+    used: impl Fn(&K) -> Option<u64>,
+) -> Vec<K> {
+    let mut gone = Vec::new();
+    while order.len() > most {
+        let Some(old) = order.pop_front() else { break };
+        if spins > 0 && used(&old).is_some_and(|u| frame.saturating_sub(u) < USED_LATELY_FRAMES) {
+            spins -= 1;
+            order.push_back(old);
+        } else {
+            gone.push(old);
+        }
+    }
+    gone
+}
 
 /// The tiny copy of the texture `view` shows, its view written at `at`
 /// ([`self`] (b)); the resource the slot keeps.
@@ -781,10 +862,14 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
     let height = m.height * layout.desc.block;
     let host = crate::host::host().ok_or(NoTiny::NotMade)?;
     let frame = crate::frame::current();
-    // Read already this frame (each draw's table copy asks again): as it was.
+    // Read within the last RECHECK_FRAMES (each draw's table copy and every
+    // look asks again): as it was, without reading the title's memory.
     let fresh = {
-        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache.as_ref().and_then(|c| c.get(&key)).filter(|(_, _, f)| *f == frame).map(|(t, _, _)| t.clone())
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.as_mut().and_then(|c| c.get_mut(&key)).filter(|e| frame.saturating_sub(e.read) <= RECHECK_FRAMES).map(|e| {
+            e.used = frame;
+            e.tiny.clone()
+        })
     };
     if let Some(tiny) = fresh {
         COUNTS.tiny_cached.fetch_add(1, Relaxed);
@@ -795,7 +880,9 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
     let row = m.width as usize * eb;
     let plane = row * m.height as usize;
     let whole = if layout.slices == 1 { layout.bytes_from(level) } else { layout.size };
-    let linear = if !xor && !volume && !layout.thick && whole <= MOST_READ {
+    // An array is gathered: its smallest levels lie apart, one by slice, and
+    // reading it whole read every slice's large levels too.
+    let linear = if !xor && !volume && !layout.thick && layout.slices == 1 && whole <= MOST_READ {
         let read = whole as usize;
         if crate::texture::mapped_bytes(memory as *const u8, read) < read as u64 {
             return Err(NoTiny::Unmapped);
@@ -829,9 +916,10 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
     };
     let cached = {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache.as_mut().and_then(|c| c.get_mut(&key)).filter(|(_, d, _)| *d == digest).map(|entry| {
-            entry.2 = frame;
-            entry.0.clone()
+        cache.as_mut().and_then(|c| c.get_mut(&key)).filter(|e| e.digest == digest).map(|e| {
+            e.read = frame;
+            e.used = frame;
+            e.tiny.clone()
         })
     };
     let tiny = match cached {
@@ -845,14 +933,13 @@ fn make_tiny(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Result<ID3D12Resou
             COUNTS.tiny_made.fetch_add(1, Relaxed);
             let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
             let cache = cache.get_or_insert_with(Default::default);
-            if cache.insert(key, (t.clone(), digest, frame)).is_none() {
+            let entry = Tiny { tiny: t.clone(), digest, read: frame, used: frame };
+            if cache.insert(key, entry).is_none() {
                 let mut order = CACHE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                 order.push_back(key);
-                while order.len() > CACHE_MOST {
-                    if let Some(old) = order.pop_front() {
-                        // (Slots that show it keep it alive.)
-                        cache.remove(&old);
-                    }
+                // (Slots that show one let go keep it alive.)
+                for old in keep_within(&mut order, cache_most(), frame, 64, |k| cache.get(k).map(|e| e.used)) {
+                    cache.remove(&old);
                 }
             }
             t
@@ -1258,6 +1345,36 @@ fn placed(device: &ID3D12Device, heap: &D3D12_HEAP_PROPERTIES, desc: &D3D12_RESO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_null_structure_and_multisampled_views_read_zeros() {
+        // Whatever DARNER_NULL_ZERO says, a texture of the title's and a target keep their way.
+        assert!(!zero_for(Class::Texture));
+        assert!(!zero_for(Class::Target));
+        // The others follow the switch.
+        for class in [Class::Null, Class::Structure, Class::Multisampled] {
+            assert_eq!(zero_for(class), null_zero(), "{class:?}");
+        }
+    }
+
+    #[test]
+    fn the_tiny_cache_lets_the_oldest_unused_go_first() {
+        use std::collections::{HashMap, VecDeque};
+        // Keys 1..=5 in order; 2 and 4 served lately (frame 1000), the others long ago.
+        let used: HashMap<u32, u64> = [(1, 10), (2, 1000), (3, 20), (4, 990), (5, 30)].into_iter().collect();
+        let mut order: VecDeque<u32> = (1..=5).collect();
+        let gone = keep_within(&mut order, 3, 1000, 64, |k| used.get(k).copied());
+        assert_eq!(gone, vec![1, 3]);
+        assert_eq!(order, VecDeque::from(vec![4, 5, 2]));
+        // Every one served lately: past the spins, the oldest go all the same.
+        let mut order: VecDeque<u32> = VecDeque::from(vec![2, 4]);
+        let gone = keep_within(&mut order, 1, 1000, 1, |k| used.get(k).copied());
+        assert_eq!(gone, vec![4]);
+        assert_eq!(order, VecDeque::from(vec![2]));
+        // Nothing past the bound: nothing goes.
+        let mut order: VecDeque<u32> = (1..=3).collect();
+        assert!(keep_within(&mut order, 3, 1000, 64, |k| used.get(k).copied()).is_empty());
+    }
 
     #[test]
     fn the_switch_reads_one_and_two_only() {

@@ -265,6 +265,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Atomic bitmap of slots where `kept[i]` is `Some(_)`: avoids locking all
+    /// ~1.26M per-slot mutexes during `slots_showing` / `slots_stamped` scans.
+    kept_slots: Slots,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -288,6 +291,10 @@ pub(crate) struct HostHeap {
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
     /// buffers from the whole heap.
     buffers: Slots,
+    /// Title buffer slots claimed by a draw table (`DARNER_TABLED_BUFFERS=1`):
+    /// kept out of `buffers` and `heap_buffer_pass` so stale draw-table buffer
+    /// descriptors never pin `shadow::LOOSE` windows in `BufferSweep`.
+    tabled_buffers: Slots,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Slots,
@@ -347,6 +354,11 @@ pub(crate) struct HostHeap {
     /// Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by dakisback2 ecc49d5b.)
     has_tlas_slots: std::sync::atomic::AtomicBool,
     tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
+    /// Non-tabled (bindless) buffer slots evicted because their loose window's
+    /// title memory became wholly unmapped: `(slot -> (start, end))` so a later
+    /// remap over `[start, end)` wakes them back up into `buffers`/`changed`.
+    has_unmapped_buffers: std::sync::atomic::AtomicBool,
+    unmapped_buffers: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -1463,6 +1475,13 @@ pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 3] =
 fn tabled_out() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_TABLED_TEXTURES").is_none_or(|v| v != "1"))
+}
+
+/// Whether buffer slots claimed by a draw table stay out of `heap_buffer_pass`
+/// and `BufferSweep` (`DARNER_TABLED_BUFFERS=1` by default; `=0` disables).
+pub(crate) fn tabled_buffers_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_TABLED_BUFFERS").is_none_or(|v| v != "0"))
 }
 
 /// Whether a table read of a slot the queue holds leaves it out also when
@@ -3643,6 +3662,7 @@ impl HostHeap {
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_slots: Slots::new((count + extra) as usize),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
@@ -3650,6 +3670,7 @@ impl HostHeap {
             strides_wb,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
             buffers: Slots::new(count as usize),
+            tabled_buffers: Slots::new(if sampler { 0 } else { count as usize }),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks_and_index(marks.clone(), due_index())),
             checking: Mutex::new(std::collections::HashSet::new()),
@@ -3678,6 +3699,8 @@ impl HostHeap {
             remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_slots: Mutex::default(),
+            has_unmapped_buffers: std::sync::atomic::AtomicBool::new(false),
+            unmapped_buffers: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -4154,12 +4177,40 @@ impl HostHeap {
         }
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ranges) = ranges {
-                ranges.into_iter().flat_map(|(start, end)| placed.slots_in(start, end)).collect()
+            if let Some(ranges) = ranges.as_deref() {
+                ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
             } else {
                 placed.by_slot.keys().copied().collect()
             }
         };
+        if self.has_unmapped_buffers.load(Ordering::Acquire) {
+            let woken: Vec<u32> = {
+                let mut unmapped = self.unmapped_buffers.lock().unwrap_or_else(|e| e.into_inner());
+                let mut out = Vec::new();
+                unmapped.retain(|&slot, &mut (s, e)| {
+                    let hit = match ranges.as_deref() {
+                        Some(ranges) => ranges.iter().any(|&(rs, re)| rs < e && re > s),
+                        None => true,
+                    };
+                    if hit {
+                        out.push(slot);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if unmapped.is_empty() {
+                    self.has_unmapped_buffers.store(false, Ordering::Release);
+                }
+                out
+            };
+            for slot in woken {
+                if !self.buffer_slot_tabled(slot) {
+                    self.buffers.put(slot);
+                    self.changed.put(slot);
+                }
+            }
+        }
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
@@ -4605,8 +4656,9 @@ impl HostHeap {
         let mut tiny = None;
         let mut zero = None;
         let way = if mode == 0 {
-            // (As before: the neutral texture, or null where it has none.)
-            Way::Neutral
+            // (As before: the neutral texture, or null where it has none;
+            // `DARNER_NULL_ZERO=1`: null for the title's null views.)
+            if noneutral::zero_for(class) { Way::Null } else { Way::Neutral }
         } else if class == Class::Target {
             // Not rendered yet: what an empty target reads.
             zero = noneutral::zero_view(view, self.at(index));
@@ -5076,16 +5128,23 @@ impl HostHeap {
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, u64, bool, bool, bool)> {
-        self.kept
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                let i = i as u32;
+        let mut out = Vec::new();
+        for (word_idx, word) in self.kept_slots.0.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let i = word_idx as u32 * 64 + bits.trailing_zeros();
+                bits &= bits - 1;
+                let Some(slot) = self.kept.get(i as usize) else {
+                    continue;
+                };
                 let (raw, key) = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    let raw = windows::core::Interface::as_raw(r.as_ref()?) as usize;
+                    let Some(res) = r.as_ref() else {
+                        continue;
+                    };
+                    let raw = windows::core::Interface::as_raw(res) as usize;
                     if !raws.contains(&raw) {
-                        return None;
+                        continue;
                     }
                     // A concurrent write may still be in progress. The
                     // commit checks both fields under the Made lock. A
@@ -5095,10 +5154,12 @@ impl HostHeap {
                     (raw, self.made.get(i).unwrap_or(0))
                 };
                 let title = i < self.count && !self.sampler;
-                let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
-                Some((i, raw, key, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok))
-            })
-            .collect()
+                let stamp = self.tabled_stamp(i);
+                let ok = title && tabled_out() && stamp != 0 && !self.buffers.contains(i);
+                out.push((i, raw, key, ok, seen_since(stamp, cutoff, frame), title && !ok));
+            }
+        }
+        out
     }
 
     /// For texture residency (`crate::resource`'s `texres`,
@@ -5110,22 +5171,30 @@ impl HostHeap {
     /// The fifth: the stamp of the last table read of it alone
     /// ([`HostHeap::table_read`]; 0 never or without mode 2).
     pub(crate) fn slots_stamped(&self, raws: &std::collections::HashSet<usize>) -> Vec<(u32, usize, bool, u32, u32)> {
-        self.kept
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                let i = i as u32;
+        let mut out = Vec::new();
+        for (word_idx, word) in self.kept_slots.0.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let i = word_idx as u32 * 64 + bits.trailing_zeros();
+                bits &= bits - 1;
+                let Some(slot) = self.kept.get(i as usize) else {
+                    continue;
+                };
                 let raw = {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    windows::core::Interface::as_raw(r.as_ref()?) as usize
+                    let Some(res) = r.as_ref() else {
+                        continue;
+                    };
+                    windows::core::Interface::as_raw(res) as usize
                 };
                 if !raws.contains(&raw) {
-                    return None;
+                    continue;
                 }
                 let title = i < self.count && !self.sampler;
-                Some((i, raw, title, self.tabled_stamp(i) & !TABLED_READ, self.table_read_stamp(i)))
-            })
-            .collect()
+                out.push((i, raw, title, self.tabled_stamp(i) & !TABLED_READ, self.table_read_stamp(i)));
+            }
+        }
+        out
     }
 
     /// For texture residency: what slot `index` shows now (raw pointer)
@@ -5160,7 +5229,7 @@ impl HostHeap {
         let index = slot.index;
         let title = index < self.count && !self.sampler;
         let stamp = self.tabled_stamp(index);
-        let ok = title && tabled_out() && stamp != 0;
+        let ok = title && tabled_out() && stamp != 0 && !self.buffers.contains(index);
         self.id == slot.heap_id && self.made.get(index) == Some(slot.key) && self.raw_in(index) == Some(raw)
             && !seen_since(stamp, cutoff, frame) && if slot.indexed { title && !ok } else { ok }
     }
@@ -5198,6 +5267,11 @@ impl HostHeap {
     #[cfg(test)]
     pub(crate) fn lock_made_for_test(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
         self.made.lock(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_slot_for_test(&self, index: u32, resource: ID3D12Resource) {
+        self.keep(index, Some(resource));
     }
 
     /// Title slot `index` goes back to null at once, its host copy about to
@@ -5258,6 +5332,113 @@ impl HostHeap {
         self.texture_slot_here(index);
         self.unmake(index);
         Some(true)
+    }
+
+    /// Evicts a title descriptor slot pinning an unmapped or idle `shadow::LOOSE`
+    /// window (`expected_raw`). Non-blocking on `made.try_lock(index)` so a slot
+    /// concurrently being mirrored stays untouched (`None`). When `unmapped_span`
+    /// is `Some((start, end))`, removes the slot from `buffers` and `buffer_sweep`
+    /// so `heap_buffer_pass` stops recreating/pinning the unmapped window, while
+    /// remembering non-tabled (bindless) slots in `unmapped_buffers` so a later
+    /// remap over `[start, end)` wakes them up.
+    ///
+    /// If `self.changed.contains(index)` (e.g., `DARNER_KEEP_BUFFERS=1` deferred a
+    /// rewrite to another mapped buffer while keeping the stale view), still unmakes
+    /// the stale view and drops its `BufferSweep` entry, but keeps `index` in
+    /// `buffers` and `changed` instead of parking it in `unmapped_buffers` so
+    /// `heap_buffer_pass` remakes the new buffer.
+    pub(crate) fn loose_slot_evicted(
+        &self,
+        index: u32,
+        expected_raw: usize,
+        unmapped_span: Option<(u64, u64)>,
+    ) -> Option<bool> {
+        if index >= self.count || self.sampler {
+            return Some(false);
+        }
+        let held = self.made.try_lock(index)?;
+        if self.raw_in(index) != Some(expected_raw) {
+            return Some(false);
+        }
+        let pending_rewrite = unmapped_span.is_some() && self.changed.contains(index);
+        if self.made.get(index).is_some_and(|k| k != 0) {
+            self.unmake(index);
+        } else {
+            self.quick_is(index, 0);
+            null_view(self.at(index));
+            self.put(index);
+            self.clear_twin(index);
+            self.write_stride(index, 0);
+            self.keep(index, None);
+        }
+        drop(held);
+        if let Some((start, end)) = unmapped_span {
+            if !pending_rewrite {
+                let was_buf = self.buffers.remove(index);
+                if was_buf || (!self.tabled_buffers.contains(index) && self.tabled_stamp(index) == 0) {
+                    use std::sync::atomic::Ordering::{Relaxed, Release};
+                    SPANNED[0].fetch_min(start, Relaxed);
+                    SPANNED[1].fetch_max(end, Relaxed);
+                    self.unmapped_buffers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(index, (start, end));
+                    self.has_unmapped_buffers.store(true, Release);
+                }
+            }
+            if let Ok(mut sweep) = self.buffer_sweep.try_lock() {
+                sweep.remove_slot(index);
+            } else {
+                self.changed.put(index);
+            }
+            if pending_rewrite {
+                self.changed.put(index);
+            }
+        }
+        Some(true)
+    }
+
+    /// Wakes a previously evicted unmapped bindless buffer slot if its window
+    /// could not be detached from `LOOSE` (e.g., concurrent remap race).
+    pub(crate) fn wake_unmapped_buffer_slot(&self, index: u32) {
+        if !self.has_unmapped_buffers.load(Ordering::Acquire) {
+            return;
+        }
+        let woke = {
+            let mut unmapped = self.unmapped_buffers.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = unmapped.remove(&index).is_some();
+            if unmapped.is_empty() {
+                self.has_unmapped_buffers.store(false, Ordering::Release);
+            }
+            removed
+        };
+        if woke && !self.buffer_slot_tabled(index) {
+            self.buffers.put(index);
+            self.changed.put(index);
+        }
+    }
+
+    /// Non-blocking removal of any `BufferSweep::ranges` entries pinning one of
+    /// `raws` (unmapped `shadow::LOOSE` buffer/staging pointers). Returns the
+    /// removed slot indices so an aborted reclaim can immediately mark any
+    /// still-live bindless slots changed.
+    pub(crate) fn drop_sweep_shadows(&self, raws: &std::collections::HashSet<usize>) -> Vec<u32> {
+        if self.sampler || raws.is_empty() {
+            return Vec::new();
+        }
+        if let Ok(mut sweep) = self.buffer_sweep.try_lock() {
+            sweep.remove_shadows(raws)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Re-queues a bindless buffer slot whose `BufferSweep` entry was dropped
+    /// before an aborted loose-window reclaim.
+    pub(crate) fn wake_sweep_slot(&self, index: u32) {
+        if !self.sampler && self.buffers.contains(index) {
+            self.changed.put(index);
+        }
     }
 
     /// The memory of the texture title slot `index` views is there (again):
@@ -5552,9 +5733,26 @@ impl HostHeap {
     }
 
     /// Title slot `index` lies in a table a draw reads or had made afresh:
-    /// what it holds is the draw's to make ([`HostHeap::copied_tabled`]).
-    pub(crate) fn slot_tabled(&self, index: u32) {
-        self.tabled_in(index, false, crate::frame::current());
+    /// what it holds is the draw's to make ([`HostHeap::copied_tabled`],
+    /// [`HostHeap::buffer_slot_tabled`]). Only slots actually read by the draw
+    /// (`read == true`) are marked in `tabled_buffers` so unread neighboring
+    /// bindless slots inside small (`<= 64`) tables stay tracked by
+    /// `heap_buffer_pass`.
+    pub(crate) fn slot_tabled(&self, index: u32, read: bool) {
+        let frame = crate::frame::current();
+        self.tabled_in(index, false, frame);
+        if read && tabled_buffers_out() && index < self.count && !self.sampler {
+            self.tabled_buffers.put(index);
+            if self.buffers.remove(index) {
+                self.changed.put(index);
+            }
+        }
+    }
+
+    /// Whether title slot `index` is a draw-table buffer slot kept out of
+    /// `heap_buffer_pass` (`DARNER_TABLED_BUFFERS=1`).
+    pub(crate) fn buffer_slot_tabled(&self, index: u32) -> bool {
+        tabled_buffers_out() && self.tabled_buffers.contains(index)
     }
 
     /// The title slots that hold buffer views.
@@ -5730,7 +5928,35 @@ impl HostHeap {
         if !darner_shader::emit::view_start_remainder() {
             self.write_stride(index, stride.unwrap_or(0) | kind);
         }
-        let was = if stride.is_some() {
+        if !seen && self.has_unmapped_buffers.load(Ordering::Acquire) {
+            let mut unmapped = self.unmapped_buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if unmapped.remove(&index).is_some() && unmapped.is_empty() {
+                self.has_unmapped_buffers.store(false, Ordering::Release);
+            }
+        }
+        let tabled_buf = if tabled_buffers_out() {
+            if !seen {
+                if self.tabled_lately(index, frame) {
+                    if stride.is_some() {
+                        self.tabled_buffers.put(index);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    self.tabled_buffers.remove(index);
+                    if let Some(t) = self.tabled.get(index as usize) {
+                        t.store(0, Ordering::Relaxed);
+                    }
+                    false
+                }
+            } else {
+                self.tabled_buffers.contains(index)
+            }
+        } else {
+            false
+        };
+        let was = if stride.is_some() && !tabled_buf {
             self.buffers.put(index);
             true
         } else {
@@ -5929,9 +6155,11 @@ impl HostHeap {
     /// Takes the resource dynamic slot `slot` (a taken one) keeps into
     /// `retired`.
     fn take_kept_of(&self, slot: u32, retired: &mut Vec<ID3D12Resource>) {
-        if let Some(kept) = self.kept.get((self.count + slot) as usize)
+        let idx = self.count + slot;
+        if let Some(kept) = self.kept.get(idx as usize)
             && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
         {
+            self.kept_slots.remove(idx);
             retired.push(resource);
         }
     }
@@ -6010,7 +6238,13 @@ impl HostHeap {
         let kept = make_twinned(view, self.at(index), self.twin(index), Some(&mut bias));
         let made = kept.is_some();
         let stand_in = if kept.is_none() {
-            neutral_for(view, self.at(index))
+            if is_texture_view(view) && noneutral::zero_for(noneutral::class(view)) {
+                // The title's null view reads zeros (`DARNER_NULL_ZERO=1`).
+                null_for(view, self.at(index));
+                None
+            } else {
+                neutral_for(view, self.at(index))
+            }
         } else {
             if is_texture_view(view) {
                 noneutral::count(noneutral::Site::Table, noneutral::class(view), noneutral::Way::Ready, None, false);
@@ -6411,6 +6645,11 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
+            if resource.is_some() {
+                self.kept_slots.put(index);
+            } else {
+                self.kept_slots.remove(index);
+            }
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -6437,6 +6676,11 @@ impl HostHeap {
             // The same again: nothing to clone or retire.
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
+            }
+            if resource.is_some() {
+                self.kept_slots.put(index);
+            } else {
+                self.kept_slots.remove(index);
             }
             std::mem::replace(&mut *slot, resource.cloned())
         };
@@ -6926,7 +7170,11 @@ impl HostHeap {
         if shown != key {
             let frame = crate::frame::current();
             if tabled_read {
-                self.stamp_tabled_atomic(index, is_texture_view(&view), frame);
+                let tex = is_texture_view(&view);
+                self.stamp_tabled_atomic(index, tex, frame);
+                if !tex && tabled_buffers_out() && !self.sampler {
+                    self.tabled_buffers.put(index);
+                }
                 already_tabled = true;
             }
             // Views of other textures in the memory this one describes
@@ -10488,6 +10736,108 @@ void main() {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    #[test]
+    fn tabled_buffer_slots_stay_out_of_heap_buffer_pass_until_repurposed() {
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return;
+        };
+        let buf_view = View::Shader(0, Some([39, 1, 5768, 0, 0, 0, 64, 0, 1, 0]));
+        let frame = 100u64;
+        // Initial bindless write puts slots 5 and 6 in `buffers`.
+        let _ = heap.note_buffer_at(5, Some(&buf_view), false, frame, None);
+        let _ = heap.note_buffer_at(6, Some(&buf_view), false, frame, None);
+        assert!(heap.buffer_slots().contains(&5));
+        assert!(heap.buffer_slots().contains(&6));
+        assert!(!heap.buffer_slot_tabled(5));
+        let _ = heap.buffer_changes();
+
+        // An unread neighbor inside an `n <= 64` draw table (`read = false`)
+        // must NOT be removed from `buffers` / `heap_buffer_pass`.
+        heap.slot_tabled(6, false);
+        assert!(!heap.buffer_slot_tabled(6));
+        assert!(heap.buffer_slots().contains(&6));
+
+        // Once actually read through a draw table (`read = true`), slot 5 leaves
+        // `buffers`, queues a change so `BufferSweep` drops it, and stays tabled
+        // past `COPIED_FRAMES`.
+        heap.slot_tabled(5, true);
+        assert!(heap.buffer_slot_tabled(5));
+        assert!(!heap.buffer_slots().contains(&5));
+        assert!(heap.buffer_changes().contains(&5));
+
+        // Same-record seen update keeps it tabled and out of `buffers`.
+        let _ = heap.note_buffer_at(5, Some(&buf_view), true, frame + 200, None);
+        assert!(heap.buffer_slot_tabled(5));
+        assert!(!heap.buffer_slots().contains(&5));
+
+        // A genuinely new write (`seen = false`) after `TABLED_FRAMES` clears
+        // BOTH `tabled_buffers` AND `tabled_stamp`, restoring slot 5 to `buffers`
+        // for bindless reuse so it is never misclassified as a stale tabled slot.
+        let far_frame = frame + TABLED_FRAMES + 100;
+        let _ = heap.note_buffer_at(5, Some(&buf_view), false, far_frame, None);
+        assert!(!heap.buffer_slot_tabled(5));
+        assert_eq!(heap.tabled_stamp(5), 0);
+        assert!(heap.buffer_slots().contains(&5));
+    }
+
+    #[test]
+    fn kept_slots_and_loose_slot_eviction_track_unmapped_buffers() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return;
+        };
+        let (buf, _) = host.upload_buffer(4096).expect("upload buffer");
+        let raw = buf.as_raw() as usize;
+        let set: std::collections::HashSet<usize> = [raw].into_iter().collect();
+
+        // Keeping `buf` in slot 3 populates `kept_slots` and `slots_showing`.
+        heap.keep(3, Some(buf.clone()));
+        let shown = heap.slots_showing(&set, 10, 5);
+        assert_eq!(shown.len(), 1);
+        assert_eq!((shown[0].0, shown[0].1), (3, raw));
+
+        // Evicting slot 3 as an unmapped bindless buffer clears `kept` and
+        // `kept_slots` and records its span in `unmapped_buffers`.
+        assert_eq!(heap.loose_slot_evicted(3, raw, Some((0x2000, 0x4000))), Some(true));
+        assert!(heap.slots_showing(&set, 10, 5).is_empty());
+        assert!(heap.has_unmapped_buffers.load(Ordering::Acquire));
+
+        // Remapping overlapping memory wakes slot 3 back into `buffers` + `changed`.
+        let _ = heap.buffer_changes();
+        let history = Mutex::new(RemapQueue::new());
+        history.lock().unwrap().record(0x3000, 0x5000, 64);
+        heap.refresh_remapped(&history, 10);
+        assert!(!heap.has_unmapped_buffers.load(Ordering::Acquire));
+        assert!(heap.buffer_slots().contains(&3));
+        assert!(heap.buffer_changes().contains(&3));
+
+        // Explicit wake also clears `unmapped_buffers` on detach race.
+        heap.keep(4, Some(buf.clone()));
+        assert_eq!(heap.loose_slot_evicted(4, raw, Some((0x8000, 0x9000))), Some(true));
+        assert!(heap.has_unmapped_buffers.load(Ordering::Acquire));
+        let _ = heap.buffer_changes();
+        heap.wake_unmapped_buffer_slot(4);
+        assert!(!heap.has_unmapped_buffers.load(Ordering::Acquire));
+        assert!(heap.buffer_slots().contains(&4));
+        assert!(heap.buffer_changes().contains(&4));
+
+        // Pending rewrite (e.g. `DARNER_KEEP_BUFFERS=1`): evicting the stale
+        // unmapped view keeps the slot in `buffers` + `changed` and does not
+        // park it in `unmapped_buffers`.
+        let _ = heap.buffer_changes();
+        heap.keep(5, Some(buf));
+        heap.buffers.put(5);
+        heap.changed.put(5);
+        assert_eq!(heap.loose_slot_evicted(5, raw, Some((0xA000, 0xB000))), Some(true));
+        assert!(heap.slots_showing(&set, 10, 5).is_empty());
+        assert!(!heap.has_unmapped_buffers.load(Ordering::Acquire));
+        assert!(heap.buffer_slots().contains(&5));
+        assert!(heap.buffer_changes().contains(&5));
     }
 
     /// Views that begin where no host view can: raw ones off 16 bytes,

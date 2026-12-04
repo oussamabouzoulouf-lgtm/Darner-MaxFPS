@@ -102,7 +102,7 @@ const VIEWS: u32 = 64;
 /// and then their slow mean; 160 x 90 points of three entries, each colour's
 /// light in `w`.
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, flags=DATA_VOLATILE), visibility=SHADER_VISIBILITY_PIXEL), UAV(u1, flags=DATA_VOLATILE), UAV(u2, flags=DATA_VOLATILE)"
 #define CELLS (64 * 36)
 #define PX 160
 #define POINTS_READY (PX * 90 * 3)
@@ -394,5 +394,94 @@ mod tests {
         assert_eq!(parse(Some("-1")), 1.0);
         assert_eq!(parse(Some("x")), 1.0);
         assert_eq!(parse(Some("100")), 16.0);
+    }
+
+    /// Running the mirror pass with `colour` in `PIXEL_SHADER_RESOURCE` (0x80)
+    /// or `SHADER_RESOURCE` (0xC0) must emit zero D3D12 debug errors (`id=538`
+    /// previously fired on `SetGraphicsRootDescriptorTable` when `t0` defaulted
+    /// to `SHADER_VISIBILITY_ALL`).
+    #[test]
+    fn mirror_pass_root_signature_visibility_is_clean_in_d3d12() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let Some(host) = host() else {
+            return;
+        };
+        if cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DEBUG") {
+            assert!(host.device.cast::<ID3D12InfoQueue>().is_ok(), "D3D12 debug info queue must be active");
+        }
+        let _ = host.log_messages();
+        let pass = pass().expect("mirror pass");
+        let pso = pass.pipeline(DXGI_FORMAT_R8G8B8A8_UNORM).expect("mirror PSO");
+
+        let make_tex = |flags| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 16,
+                Height: 16,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid 16x16 texture creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut out)
+                    .unwrap();
+            }
+            out.unwrap()
+        };
+        let lit = make_tex(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let colour = make_tex(D3D12_RESOURCE_FLAG_NONE);
+        let cells = host.uav_buffer((64 * 36 + 1) * 16).unwrap();
+        let points = host.uav_buffer(160 * 90 * 3 * 16).unwrap();
+
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        let slot = pass.next.fetch_add(1, Relaxed) % VIEWS;
+        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+        let rtv = host.rtv(Some(&lit), None);
+        let words = [1.0f32.to_bits(), 1.0f32.to_bits(), 0.25f32.to_bits(), 0];
+
+        let list = host.new_list().unwrap();
+        let l = &list.list;
+        // Test BOTH `PIXEL_SHADER_RESOURCE` (0x80) and `SHADER_RESOURCE` (0xC0) states!
+        // SAFETY: open list, live resources, valid root signature & PSO.
+        unsafe {
+            host.device.CreateShaderResourceView(&colour, Some(&srv), cpu);
+            l.ResourceBarrier(&[
+                crate::host::transition(&lit, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                crate::host::transition(&colour, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            ]);
+            l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            l.SetGraphicsRootSignature(&pass.root);
+            l.SetPipelineState(&pso);
+            l.SetGraphicsRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+            l.SetGraphicsRootDescriptorTable(1, gpu);
+            l.SetGraphicsRootUnorderedAccessView(2, cells.GetGPUVirtualAddress());
+            l.SetGraphicsRootUnorderedAccessView(3, points.GetGPUVirtualAddress());
+            l.OMSetRenderTargets(1, Some(&rtv), false, None);
+            l.RSSetViewports(&[D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
+            l.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 16, bottom: 16 }]);
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            l.DrawInstanced(3, 1, 0, 0);
+            l.Close().unwrap();
+        }
+        assert_eq!(host.log_messages(), None, "D3D12 errors during mirror pass recording");
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None, "D3D12 errors during mirror pass execution");
     }
 }

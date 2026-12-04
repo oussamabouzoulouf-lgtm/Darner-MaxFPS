@@ -34,7 +34,7 @@ const PASSES: u32 = 4;
 const RUNS: usize = 7;
 
 const SHADER: &str = r#"
-#define RS "SRV(t0), UAV(u0), RootConstants(num32BitConstants=2, b0)"
+#define RS "SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE), RootConstants(num32BitConstants=2, b0)"
 ByteAddressBuffer from : register(t0);
 RWByteAddressBuffer to : register(u0);
 cbuffer c : register(b0) { uint row; uint stores; };

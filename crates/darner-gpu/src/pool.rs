@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -1084,7 +1084,42 @@ pub(crate) fn park_card_target() -> u64 {
         return park_target_less_kept(target, less);
     }
     let budget = limit.map_or(budget, |mb| if budget == 0 { mb << 20 } else { budget.min(mb << 20) });
-    park_target_less_on(budget, target, less)
+    let kept = park_target_less_on(budget, target, less);
+    park_target_live(budget, kept, park_live_room() && park_framegen_reserve() && crate::streamline::framegen_live())
+}
+
+/// `DARNER_TEX_PARK_LIVE_ROOM=1` (off, under test): once frame generation runs, the park's target
+/// on a card of 13 GB of budget and more is the texture queue's line too (upstream 30dd75d's: the
+/// normal line less 512 MB), not the launcher's 80 %. The launcher's share with frame generation
+/// (`DARNER_TEXTURE_ROOM_PERCENT=80`, `DARNER_FRAMEGEN_ROOM_RESERVE=1`) keeps frame generation's
+/// room free while the world loads; once it runs its memory is in DXGI's figure the target is
+/// weighed against, and 30dd75d raised the queue's line but not the park's. RTX 4080, FG 2X,
+/// logs darner-nvidia-20261204-001937 and -013412: the queue's line at about 91 % of the budget,
+/// the park's target at 80 % (11.3 of 14.1 GB) with the card at 12.1-12.3 GB, so every new
+/// texture block went to the PC's memory: 2.2-3.1 GB of live textures there by the end, and
+/// the card's time a frame at equal draws +5.6 to +7.4 ms in the minutes with 1.5 GB or more
+/// parked (3.9 ms a GB parked, fit over 52 minutes) against minutes under 1 GB, which ran as an
+/// RB7 run with the 80 % line. The textures are the same; only where they lie changes.
+fn park_live_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_TEX_PARK_LIVE_ROOM").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the launcher's share is frame generation's reserve (`DARNER_FRAMEGEN_ROOM_RESERVE`, set
+/// with the 80 % it puts in `DARNER_TEXTURE_ROOM_PERCENT`; a share the player set has none).
+fn park_framegen_reserve() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_FRAMEGEN_ROOM_RESERVE").is_some())
+}
+
+/// The park's target `kept` on a card of `budget` bytes, raised to the texture queue's live line
+/// ([`crate::resource::line_for`] less 512 MB) when `live` ([`park_live_room`]) and the budget is
+/// [`PARK_LESS_BIG`] or more; never lowered.
+pub(crate) fn park_target_live(budget: u64, kept: u64, live: bool) -> u64 {
+    if !live || budget < PARK_LESS_BIG {
+        return kept;
+    }
+    kept.max(crate::resource::line_for(budget).saturating_sub(512 << 20))
 }
 
 /// Cards of this budget and more ([`park_target_less_on`]): 16 GB ones (about 14.6 to 15.2
@@ -2086,9 +2121,34 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
 }
 
-/// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
-/// their block, where the host allows it (as before; `DARNER_POOL_SMALL=0`:
-/// at multiples of 64 KiB, as every other texture).
+/// Whether the host's card is a discrete NVIDIA one ([`note_card`]): what
+/// `DARNER_POOL_SMALL=auto` follows.
+static NVIDIA_CARD: AtomicBool = AtomicBool::new(false);
+
+/// Notes the host's card for [`small_placement`] when the host is made, before
+/// any texture is placed.
+pub(crate) fn note_card(discrete_nvidia: bool) {
+    NVIDIA_CARD.store(discrete_nvidia, Ordering::Relaxed);
+}
+
+/// What a value of `DARNER_POOL_SMALL` asks for, in the environment and in
+/// the `DARNER_HOT_AB` file alike: `0` off, `auto` (or nothing) by the card,
+/// anything else on.
+fn small_wanted(set: &str, discrete_nvidia: bool) -> bool {
+    match set.trim() {
+        "0" => false,
+        "" | "auto" => discrete_nvidia,
+        _ => true,
+    }
+}
+
+/// Whether small textures are placed at multiples of 4 KiB in their block,
+/// where the host allows it: the most detailed level is 64 KiB or less, the
+/// texture with its other levels may be larger. `DARNER_POOL_SMALL=auto` (the
+/// default): with a discrete NVIDIA card, about 2.4 GB less on the card at the
+/// bench and twice as many textures kept while driving; other cards keep 64 KiB
+/// multiples until tested. `1`: on any card; `0`: at multiples of 64 KiB, as
+/// every other texture.
 ///
 /// Ported from Belobug/VIctory-Belobug-AMD c278f0d, where 64 KiB multiples
 /// are the default: the two device losses of the night of 2026-11-25 with
@@ -2111,14 +2171,26 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 fn small_placement() -> bool {
     // `DARNER_HOT_AB` file: new placements only (each piece keeps the alignment it was made with).
     if let Some(v) = crate::hot::over("DARNER_POOL_SMALL") {
-        return v != "0";
+        return small_wanted(&v, NVIDIA_CARD.load(Ordering::Relaxed));
     }
     #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("DARNER_POOL_SMALL") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_POOL_SMALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let set = std::env::var("DARNER_POOL_SMALL").unwrap_or_default();
+        let set = match set.trim() {
+            "" => "auto",
+            v => v,
+        };
+        let on = small_wanted(set, NVIDIA_CARD.load(Ordering::Relaxed));
+        tracing::info!(
+            "small textures at 4 KiB steps: {} (DARNER_POOL_SMALL={set})",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -2964,6 +3036,25 @@ mod tests {
         assert_eq!(park_target_with(10_800 * MB, Some(8192), None, 80), (8192 * 80 / 100) * MB);
     }
 
+    /// `DARNER_TEX_PARK_LIVE_ROOM`: once frame generation runs, a card of 13 GB of budget and more
+    /// takes textures up to the queue's live line (the normal line less 512 MB), not the 80 %;
+    /// smaller cards, and the park before frame generation runs, keep their target; never lower.
+    #[test]
+    fn the_parks_target_follows_the_queues_line_once_frame_generation_runs() {
+        const MB: u64 = 1 << 20;
+        let (gb16, gb12) = (14_108 * MB, 11_200 * MB);
+        let share = |b: u64| b / 100 * 80;
+        // Before frame generation runs (or with the switch off): the share.
+        assert_eq!(park_target_live(gb16, share(gb16), false), share(gb16));
+        // Running: 14,108 - 768 - 512 MB, about 91 % of the budget.
+        assert_eq!(park_target_live(gb16, share(gb16), true), gb16 - 768 * MB - 512 * MB);
+        assert!(park_target_live(gb16, share(gb16), true) > share(gb16));
+        // 12 GB cards keep theirs.
+        assert_eq!(park_target_live(gb12, share(gb12), true), share(gb12));
+        // A target already higher (a player's DARNER_TEX_PARK_CARD_MB) is not lowered.
+        assert_eq!(park_target_live(gb16, 13_500 * MB, true), 13_500 * MB);
+    }
+
     #[test]
     fn slow_block_release_keeps_the_allocator_lock_available() {
         use std::sync::{Arc, mpsc};
@@ -3170,6 +3261,25 @@ mod tests {
             );
             let checked = std::env::var_os("DARNER_ACCEPTANCE").is_some_and(|v| v == "1");
             assert!(!checked || cfg!(debug_assertions) || ratio >= 5.0, "{kind:?}: {ratio:.2} times as fast, asked for 5");
+        }
+    }
+
+    /// `DARNER_POOL_SMALL` as the environment and the `DARNER_HOT_AB` file
+    /// both read it: only `auto` (or nothing) follows the card.
+    #[test]
+    fn pool_small_auto_follows_the_card_and_other_values_do_not() {
+        // The value, what it gives with a discrete NVIDIA card, and with another card.
+        let cases = [
+            ("0", false, false),
+            ("auto", true, false),
+            ("", true, false),
+            (" auto ", true, false),
+            ("1", true, true),
+            ("on", true, true),
+        ];
+        for (set, nvidia, other) in cases {
+            assert_eq!(small_wanted(set, true), nvidia, "{set:?} with a discrete NVIDIA card");
+            assert_eq!(small_wanted(set, false), other, "{set:?} with another card");
         }
     }
 

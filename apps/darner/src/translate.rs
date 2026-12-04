@@ -19,31 +19,6 @@ use darner_shader::{io, resource};
 
 use crate::shader::{MAX_FILE, Source, sources};
 
-/// Prefer a read-only memory map for pack files (avoids multi-GB heap copies).
-/// Falls back to `fs::read` when mapping is unavailable.
-enum FileBytes {
-    Mapped(memmap2::Mmap),
-    Owned(Vec<u8>),
-}
-
-impl FileBytes {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            FileBytes::Mapped(m) => m,
-            FileBytes::Owned(v) => v,
-        }
-    }
-}
-
-fn load_file_bytes(path: &Path) -> Option<FileBytes> {
-    let file = std::fs::File::open(path).ok()?;
-    // SAFETY: file is opened read-only; warm/preload do not write the path while mapped.
-    if let Ok(mapped) = unsafe { memmap2::Mmap::map(&file) } {
-        return Some(FileBytes::Mapped(mapped));
-    }
-    std::fs::read(path).ok().map(FileBytes::Owned)
-}
-
 #[derive(Default)]
 struct Tally {
     containers: usize,
@@ -214,9 +189,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let cfg = darner_core::Config::load()?;
     darner_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
-    let threads = jobs
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
-        .max(1);
+    let threads = jobs.unwrap_or(4).max(1);
     let began = std::time::Instant::now();
     // Resolve and validate the optional dump directory once. Doing this inside
     // every worker iteration performs an environment lookup and repository
@@ -238,10 +211,10 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
             {
                 continue;
             }
-            let Some(data) = load_file_bytes(entry.path()) else {
+            let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(data.as_slice());
+            let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -314,6 +287,8 @@ pub fn run(
     }
     // `DARNER_HOST_RDNA=1`: as for an AMD RDNA card (`DARNER_RDNA_FLOAT`).
     darner_shader::emit::set_host_rdna(std::env::var_os("DARNER_HOST_RDNA").is_some_and(|v| v == "1"));
+    // `DARNER_HOST_NVIDIA=1`: as for an NVIDIA card (its forms only with `DARNER_HOST_FLOAT`).
+    darner_shader::emit::set_host_nvidia(std::env::var_os("DARNER_HOST_NVIDIA").is_some_and(|v| v == "1"));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -346,10 +321,10 @@ pub fn run(
             {
                 continue;
             }
-            let Some(data) = load_file_bytes(entry.path()) else {
+            let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(data.as_slice());
+            let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -470,7 +445,7 @@ pub fn run(
     Ok(())
 }
 
-/// Skip known texture, media, audio, and RAGE asset packs that cannot contain shader containers.
+/// Skip known texture, media, and metadata packs that cannot contain shader containers.
 fn may_hold_shaders(path: &std::path::Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         None => true,
@@ -489,24 +464,6 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
                 | "pri"
                 | "config"
                 | "alignmentchunk"
-                // RAGE / GTA asset containers — scanning them only burns I/O.
-                | "ytd"
-                | "ydd"
-                | "yft"
-                | "ydr"
-                | "awc"
-                | "ymap"
-                | "ytyp"
-                | "ymf"
-                | "ybn"
-                | "ycd"
-                | "yed"
-                | "yld"
-                | "ypt"
-                | "ypdb"
-                | "meta"
-                | "gxt2"
-                | "rel"
         ),
     }
 }
@@ -540,7 +497,7 @@ mod scan_tests {
     fn skips_known_non_shader_assets_case_insensitively() {
         for extension in [
             "ttpf", "png", "jpg", "jpeg", "dds", "bik", "bk2", "wem", "bnk", "xml", "pri",
-            "config", "alignmentchunk", "ytd", "ydd", "yft", "ydr", "awc", "ymap", "ytyp",
+            "config", "alignmentchunk",
         ] {
             assert!(!may_hold_shaders(Path::new(&format!("asset.{extension}"))));
             assert!(!may_hold_shaders(Path::new(&format!(
@@ -599,7 +556,7 @@ fn precompile_visits_each_source_once_and_singletons_stay_on_the_caller() {
 
 /// `precompile`'s progress: the file being worked on out of all of them, and the bytes of
 /// the files before it out of all their bytes.
-fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
+pub(crate) fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
     let (file, files, bytes_before, total_bytes) = at;
     format!(
         "{shaders} shaders in the cache, file {file} of {files} ({} %, {} % of bytes), {secs:.0} s",
@@ -638,10 +595,13 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     for (index, (path, len)) in files.iter().enumerate() {
         let at = (index + 1, files.len(), bytes_before, total_bytes);
         bytes_before += len;
-        let Some(data) = load_file_bytes(path) else {
+        // Before the read: the first files hold no shaders, so the count of shaders alone
+        // printed nothing for the first 15 to 20 s and the preload window looked stuck.
+        println!("{}", progress_line(done.load(Ordering::Relaxed), at, started.elapsed().as_secs_f64()));
+        let Ok(data) = std::fs::read(path) else {
             continue;
         };
-        let jobs = sources(data.as_slice());
+        let jobs = sources(&data);
         for_sources(&jobs, threads, |job| {
             let Some(bytes) = job.bytes() else { return };
             let hash = blake3::hash(&bytes);

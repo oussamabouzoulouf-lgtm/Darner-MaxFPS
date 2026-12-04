@@ -783,8 +783,10 @@ pub(super) use analysis::wave64_why_reasons;
 /// Default 0: each one is proved. 31 (all of them) took 1.5 ms of the 3.9 ms the zero guards cost
 /// a frame on an RTX 2080 Ti (boat scene, 2026-12-02), but a test of PR #76 on an RTX 5090 showed
 /// dark speckled blotches on roads at sunset with 31 that were gone with 0, so 31 stays opt-in
-/// until the value that is not finite is found. It only acts where the legacy products are
-/// guarded (`host_rdna`: AMD RDNA cards, or `DARNER_HOST_RDNA=1`).
+/// until the value that is not finite is found: a texture or buffer the title has not filled, or a
+/// float target holding an infinity, makes 0 times it no number where the console gave 0, and a
+/// sum may overflow. It only acts where the legacy products are guarded (`host_rdna`: AMD RDNA
+/// cards, `DARNER_HOST_RDNA=1`, or an NVIDIA card with `DARNER_HOST_FLOAT`).
 fn legacy_finite() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| std::env::var("DARNER_LEGACY_FINITE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0) & 31)
@@ -1086,6 +1088,14 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on NVIDIA hardware
+/// ([`super::host_float`]: its forms were checked on such cards only).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
@@ -1098,7 +1108,13 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::host_float()
+    } else {
+        0
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -4676,7 +4692,8 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
+        let bits = host_rdna();
+        if bits & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
@@ -4685,12 +4702,21 @@ impl<'a> Lower<'a> {
             let k = legacy_finite();
             let (fa, fb) = (self.s.m.assumed_finite(a, k, 8), self.s.m.assumed_finite(b, k, 8));
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            // With the hardware's zero kept (`ZERO_SIGN`, NVIDIA's forms,
+            // `DARNER_HOST_FLOAT`): +0 exactly where a factor is 0, asked of
+            // the factors and not of the product (a product of two numbers
+            // that are not 0 may round to -0, and stays -0 as on the console);
+            // so no plain product of two finite factors (0 times -1 is -0).
+            // A value times itself is never -0.
+            let exact = bits & super::rdna::ZERO_SIGN != 0;
+            if a == b || !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
                 return m;
             }
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)

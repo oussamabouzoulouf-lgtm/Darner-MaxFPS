@@ -9,14 +9,8 @@ use darner_game::sgd5;
 use darner_shader::gfx10::{self, Instruction};
 use darner_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
 
-/// Files above this size are skipped (mmap / read whole for scanning).
+/// Files above this size are skipped (read whole into memory for now).
 pub(crate) const MAX_FILE: u64 = 2 << 30;
-
-fn load_file_bytes(path: &std::path::Path) -> Option<memmap2::Mmap> {
-    let file = std::fs::File::open(path).ok()?;
-    // SAFETY: opened read-only; survey path does not mutate the file.
-    unsafe { memmap2::Mmap::map(&file) }.ok()
-}
 
 /// A shader container in a file: as is, or packed in an SGD5 record.
 pub(crate) enum Source<'a> {
@@ -128,9 +122,8 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 eprintln!("skipping large file {}", path.display());
                 continue;
             }
-            let data = match load_file_bytes(path) {
-                Some(mapped) => mapped,
-                None => continue,
+            let Ok(data) = std::fs::read(path) else {
+                continue;
             };
             let mut found_here = 0;
             for source in sources(&data) {

@@ -1047,6 +1047,7 @@ pub(crate) fn pipeline(
             return Err(crate::memguard::refusal());
         };
         MADE.fetch_add(1, Ordering::Relaxed);
+        super::make::compile_begins();
         // Named for a crash report too: a driver's compiler that faults here (AMD's amdxc64,
         // the same offsets on several PCs) was otherwise named by its offset alone.
         let _call = call("make", name);
@@ -1106,11 +1107,13 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Compiled outside any lock: compiles take up to seconds. Waiting draws
+    // are told ([`super::make::compile_begins`]).
     let pso = {
         let Some(_permit) = crate::compilemem::begin(name) else {
             return Err(crate::memguard::refusal());
         };
+        super::make::compile_begins();
         let _call = call("make", name);
         create()?
     };

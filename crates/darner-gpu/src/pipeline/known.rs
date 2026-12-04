@@ -363,25 +363,6 @@ fn flush_with(
 fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
     let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
     let len = file.metadata().map_or(0, |m| m.len());
-    // Prefer mmap: known-shaders.bin is scanned sequentially and can be large.
-    // SAFETY: read-only open; journal appenders only write past `len` we snapshotted.
-    if let Ok(map) = unsafe { memmap2::Mmap::map(&file) } {
-        let bytes = &map[..];
-        let mut at = 0usize;
-        while at + 37 <= bytes.len() {
-            let head = &bytes[at..at + 37];
-            let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]) as usize;
-            let next = at + 37 + size;
-            if next > bytes.len() || next as u64 > len {
-                break;
-            }
-            let mut hash = [0; 32];
-            hash.copy_from_slice(&head[1..33]);
-            f(head[0], hash, (at + 37) as u64, size as u32);
-            at = next;
-        }
-        return at as u64;
-    }
     let mut file = std::io::BufReader::new(file);
     let mut at = 0;
     let mut head = [0u8; 37];
@@ -407,8 +388,7 @@ fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> io::Result<u64> {
     };
     let len = file.metadata()?.len();
     // Snapshot the length: writers may append while warm workers scan.
-    // 1 MiB scan buffer: fewer syscalls on large known-pipelines.bin journals.
-    scan_records(BufReader::with_capacity(1 << 20, file.take(len)), len, f)
+    scan_records(BufReader::with_capacity(64 << 10, file.take(len)), len, f)
 }
 
 fn scan_records(mut reader: impl BufRead, len: u64, mut f: impl FnMut(usize, &[u8])) -> io::Result<u64> {

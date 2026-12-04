@@ -7,8 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# AmericasLauncher checks for `target\release\victory.exe` after Build. List both
-# bins explicitly: a lone [[bin]] victory disables the default `darner` target.
+# AmericasLauncher looks for target\release\victory.exe after Build.
+# A lone [[bin]] victory would drop darner.exe, so both are listed.
 [[bin]]
 name = "darner"
 path = "src/main.rs"
@@ -30,7 +30,6 @@ blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
-memmap2.workspace = true
 # The settings file written beside itself, then put in its place (`play::write_whole`).
 tempfile.workspace = true
 

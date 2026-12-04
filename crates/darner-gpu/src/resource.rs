@@ -1370,15 +1370,32 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
     }
 }
 
+/// Mip levels from a 14-word raw `D3D12_RESOURCE_DESC`, expanding `0` to the
+/// full mip chain down to 1x1x1 (matching [`mip_count`]).
+pub(crate) fn words_mip_count(words: &[u32; 14]) -> u32 {
+    let raw = words[7] >> 16;
+    if raw != 0 {
+        return raw;
+    }
+    let width = u64::from(words[4]) | (u64::from(words[5]) << 32);
+    let height = u64::from(words[6]);
+    let depth = if words[0] == TEXTURE_3D {
+        u64::from(words[7] & 0xFFFF)
+    } else {
+        1
+    };
+    64 - width.max(height).max(depth).max(1).leading_zeros()
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
-    format: u32,
-    width: u32,
-    height: u32,
-    depth: u32,
-    row_pitch: u32,
+    pub(crate) format: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) row_pitch: u32,
 }
 
 impl PlacedFootprint {
@@ -2557,13 +2574,15 @@ fn grow_small_ranked(rank: Option<&std::collections::HashMap<usize, u64>>, most:
             r.host.small.store(0, Relaxed);
             SMALL_COUNTS[1].fetch_add(1, Relaxed);
             // (A copy that holds the levels its views asked for, as one made
-            // small for having a copy already may: kept, not made again.)
+            // small for having a copy already may: kept, not made again.
+            // One the host GPU wrote cannot be recreated from title memory.)
             let asked = r.host.wanted.load(Relaxed);
-            if made
-                .as_ref()
-                .is_some_and(|(host, _)| {
-                    host.base > quality::target(r, if asked == u32::MAX { 0 } else { base_level(&r.desc, asked) })
-                })
+            if !(placed_copied() && crate::texture::host_wrote(at))
+                && made
+                    .as_ref()
+                    .is_some_and(|(host, _)| {
+                        host.base > quality::target(r, if asked == u32::MAX { 0 } else { base_level(&r.desc, asked) })
+                    })
             {
                 crate::texture::unstage(at as This);
                 r.host.grown.store(true, Relaxed);
@@ -4004,7 +4023,7 @@ fn room_line_for(
 /// 9,881 MB weighed against 9,519 to 9,583); this gives about 290 MB of it
 /// to textures there, and keeps 90 % on cards of 7.5 GB or less.
 #[cfg(any(windows, test))]
-fn line_for(budget: u64) -> u64 {
+pub(crate) fn line_for(budget: u64) -> u64 {
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
 }
 
@@ -5228,10 +5247,10 @@ fn dead_rt_reclaimable(
 }
 
 /// Records `(frame, now_ms)` at most once per second and returns the frame
-/// number `idle_ms` ago from the 120-second ring, shared by [`slot_evict`] and
-/// [`reclaim_dead_render_targets`].
+/// number `idle_ms` ago from the 120-second ring, shared by [`slot_evict`],
+/// [`reclaim_dead_render_targets`], and loose-window slot reclamation.
 #[cfg(windows)]
-fn record_frame_ring(frame: u64, now_ms: u64, idle_ms: u64) -> Option<u64> {
+pub(crate) fn record_frame_ring(frame: u64, now_ms: u64, idle_ms: u64) -> Option<u64> {
     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
@@ -8069,10 +8088,14 @@ pub(crate) fn host_target<'a>(this: This, sub: u32) -> Option<(&'a windows::Win3
         return None;
     }
     let r = resource(this);
-    let levels = u32::from(r.desc.mip_levels).max(1);
     // SAFETY: a live texture.
     let d = unsafe { texture.GetDesc() };
     let host_levels = u32::from(d.MipLevels).max(1);
+    let levels = if r.desc.mip_levels == 0 {
+        host_levels.saturating_add(copy.base)
+    } else {
+        u32::from(r.desc.mip_levels)
+    };
     let slices = if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         1
     } else {
@@ -8109,7 +8132,7 @@ pub(crate) fn whole_copy_pairs(
     from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
 ) -> Vec<(u32, u32)> {
     use windows::core::Interface;
-    let levels = u32::from(resource(src).desc.mip_levels).max(1);
+    let levels = mip_count(&resource(src).desc);
     // SAFETY: a live texture.
     let d = unsafe { from.GetDesc() };
     // (Held levels keep every slice: the host's slices are the title's.)
@@ -8170,18 +8193,22 @@ pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
     // SAFETY: 56 bytes in the description's layout.
     let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
     let address = at as u64;
+    let dst_mips = words_mip_count(&words);
     let block = |f: u32| element(pc_format(f));
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     map.range((address, [0; 14])..=(address, [u32::MAX; 14]))
         .filter(|&((_, k), &r)| {
+            let k_mips = words_mip_count(k);
             r != this as usize
+                && k[0] == words[0]
                 && (k[4], k[5], k[6]) == (words[4], words[5], words[6])
                 && k[7] & 0xFFFF == words[7] & 0xFFFF
-                && (1..=words[7] >> 16).contains(&(k[7] >> 16))
+                && (1..=dst_mips).contains(&k_mips)
+                && (k[9], k[10]) == (words[9], words[10])
                 && block(k[8]).is_some()
                 && block(k[8]) == block(words[8])
         })
-        .map(|((_, k), &r)| (r as This, k[7] >> 16))
+        .map(|((_, k), &r)| (r as This, words_mip_count(k)))
         .collect()
 }
 
@@ -11792,6 +11819,59 @@ float4 lit() : SV_Target { return 1.0; }
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_target_handles_zero_mip_levels_and_host_written_checks_dim_and_samples() {
+        // `mip_levels == 0` in a title ResourceDesc means full mip chain;
+        // `host_target` must still resolve every valid subresource instead of dividing by 0.
+        let null = std::ptr::null();
+        let desc = ResourceDesc { flags: 0, mip_levels: 0, ..texture(16, 16, 28, 0) };
+        let mut out = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut out), S_OK);
+        let (_, sub0) = host_target(out, 0).expect("subresource 0 of mip_levels==0 texture");
+        assert_eq!(sub0, 0);
+        let (_, sub4) = host_target(out, 4).expect("subresource 4 (1x1 mip of 16x16)");
+        assert_eq!(sub4, 4);
+        assert!(host_target(out, 5).is_none(), "beyond full 5-mip chain");
+        resource_release(out);
+
+        // `host_written_like` and `host_written_block_like` must reject dimension and sample mismatches.
+        let addr = 0x7fff_0010_0000u64;
+        let base_words: [u32; 14] = [3, 0, 0, 0, 16, 0, 16, 1 | (1 << 16), 76, 1, 0, 0, 0, 0];
+        let fake_res = 0xdead_beef_0010usize as This;
+        crate::texture::note_host_written_at_for_test(addr, fake_res, 256, &base_words);
+        // Same dim/samples, different BC family (BC7): block_like matches, like rejects.
+        let bc7_same: [u32; 14] = [3, 0, 0, 0, 16, 0, 16, 1 | (1 << 16), 97, 1, 0, 0, 0, 0];
+        assert_eq!(crate::texture::host_written_like(addr, &bc7_same), None);
+        assert_eq!(crate::texture::host_written_block_like(addr, &bc7_same), Some(fake_res));
+        // Different dimension (TEXTURE3D=4): both reject!
+        let mut diff_dim = base_words;
+        diff_dim[0] = 4;
+        assert_eq!(crate::texture::host_written_like(addr, &diff_dim), None);
+        assert_eq!(crate::texture::host_written_block_like(addr, &diff_dim), None);
+        // Different sample count (MSAA 4x): both reject!
+        let mut diff_msaa = base_words;
+        diff_msaa[9] = 4;
+        assert_eq!(crate::texture::host_written_like(addr, &diff_msaa), None);
+        assert_eq!(crate::texture::host_written_block_like(addr, &diff_msaa), None);
+        crate::texture::forget_host_written(fake_res);
+
+        // `mip_levels == 0` (full mip chain) must resolve to 5 for 16x16 and match in `host_written_block_like`.
+        let addr0 = 0x7fff_0011_0000u64;
+        let words0: [u32; 14] = [3, 0, 0, 0, 16, 0, 16, 1, 76, 1, 0, 0, 0, 0];
+        assert_eq!(words_mip_count(&words0), 5);
+        let fake_res0 = 0xdead_beef_0011usize as This;
+        crate::texture::note_host_written_at_for_test(addr0, fake_res0, 256, &words0);
+        let bc7_0: [u32; 14] = [3, 0, 0, 0, 16, 0, 16, 1, 97, 1, 0, 0, 0, 0];
+        let bc7_3: [u32; 14] = [3, 0, 0, 0, 16, 0, 16, 1 | (3 << 16), 97, 1, 0, 0, 0, 0];
+        let bc7_6: [u32; 14] = [3, 0, 0, 0, 16, 0, 16, 1 | (6 << 16), 97, 1, 0, 0, 0, 0];
+        assert_eq!(crate::texture::host_written_block_like(addr0, &bc7_0), Some(fake_res0));
+        assert_eq!(crate::texture::host_written_block_like(addr0, &bc7_3), Some(fake_res0));
+        assert_eq!(crate::texture::host_written_block_like(addr0, &bc7_6), None);
+        crate::texture::forget_host_written(fake_res0);
+    }
+
     #[cfg(windows)]
     #[test]
     fn bake_fallback_allows_committed_only_inside_scope_and_not_when_critical() {

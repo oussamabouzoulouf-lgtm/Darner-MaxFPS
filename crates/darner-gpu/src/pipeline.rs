@@ -1304,6 +1304,13 @@ pub(crate) fn save_library_now() {
 pub(crate) mod loose_trace;
 #[cfg(windows)]
 mod make;
+
+/// A shader of the pipeline this thread builds is translated afresh (not
+/// from the translations on disk): see [`make::compile_begins`].
+#[cfg(windows)]
+pub(crate) fn translation_begins() {
+    make::compile_begins();
+}
 #[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]

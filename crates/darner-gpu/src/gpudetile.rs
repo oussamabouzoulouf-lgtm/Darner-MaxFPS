@@ -69,7 +69,7 @@ pub(crate) const CONSTANTS: usize = 22;
 /// (the tiled bytes, then the mask of held levels, then the pattern
 /// tables); root UAV: the linear buffer.
 pub(crate) const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
 cbuffer P : register(b0) {
     uint flags;       // bit 0: linear
     uint n;           // element bytes: 1, 2, 4, 8, 16

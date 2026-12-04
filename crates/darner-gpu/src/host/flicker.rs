@@ -431,7 +431,7 @@ fn in_source_tree(path: &Path) -> bool {
 /// The compute pass that shrinks a back buffer: [`WIDTH`] x [`HEIGHT`]
 /// bytes of luminance, four to a word, into a buffer.
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0)), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, flags=DATA_VOLATILE)), UAV(u0, flags=DATA_VOLATILE)"
 cbuffer Size : register(b0) { uint width; uint height; uint linear_light; uint unused; };
 Texture2D<float4> src : register(t0);
 RWByteAddressBuffer dst : register(u0);

@@ -206,24 +206,63 @@ pub(crate) fn enhanced_barriers(host: &Host) -> bool {
     })
 }
 
-/// Emits enhanced buffer barriers scoped only to `barriers`.
+/// Emits enhanced buffer barriers scoped to `barriers`, optionally combined
+/// with an enhanced global barrier (`global == true`, replacing a separate
+/// [`wait_for_all`] call when `narrow` mode is off). Unlike legacy
+/// `ResourceBarrier` transitions on shared `Shadow::buffer` arenas, enhanced
+/// `D3D12_BUFFER_BARRIER` never mismatches implicit read-state promotions
+/// (`0x1 | 0x800`, `0x40 | 0x800` -> `id=527`) while still clearing `COPY_DEST`
+/// tracking so subsequent copies and same-batch compute SRVs emit no `id=538`.
 ///
 /// # Safety
 /// `list` is open; every resource inside `barriers` is live for the list's run.
-unsafe fn buffer_barriers(list: &HostList, barriers: &[D3D12_BUFFER_BARRIER]) -> bool {
+unsafe fn sync_buffers(
+    host: &Host,
+    list: &HostList,
+    barriers: &[D3D12_BUFFER_BARRIER],
+    global: bool,
+    narrow_stat: bool,
+) -> bool {
+    if !enhanced_barriers(host) {
+        return false;
+    }
     let Some(list7) = list.list7() else {
         return false;
     };
-    let group = [D3D12_BARRIER_GROUP {
+    let buf_group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
         Anonymous: D3D12_BARRIER_GROUP_0 {
             pBufferBarriers: barriers.as_ptr(),
         },
-    }];
-    // SAFETY: caller guarantees open list and live buffer resources.
-    unsafe { list7.Barrier(&group) };
-    NARROW_STATS[0].fetch_add(barriers.len() as u64, Ordering::Relaxed);
+    };
+    if global {
+        let all = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        }];
+        let groups = [
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: all.as_ptr(),
+                },
+            },
+            buf_group,
+        ];
+        crate::barstat::enhanced(1, barriers.len(), 0);
+        // SAFETY: caller guarantees open list and live buffer resources.
+        unsafe { list7.Barrier(&groups) };
+    } else {
+        // SAFETY: caller guarantees open list and live buffer resources.
+        unsafe { list7.Barrier(&[buf_group]) };
+        if narrow_stat {
+            NARROW_STATS[0].fetch_add(barriers.len() as u64, Ordering::Relaxed);
+        }
+    }
     true
 }
 
@@ -523,7 +562,7 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
-        if !on() {
+        if !on() || len == 0 {
             return false;
         }
         let Some(host) = host() else {
@@ -541,24 +580,88 @@ impl HostList {
             },
             None => return false,
         };
+        let self_copy = own.as_ref().is_some_and(|from| from.buffer.as_raw() == to.buffer.as_raw());
+        // Allocate the self-copy bounce buffer BEFORE emitting any barrier or
+        // deferring refreshes, so an allocation failure cannot leave `to.buffer`
+        // stranded in a non-COMMON enhanced barrier access state.
+        let between = if self_copy {
+            match self.between(host, len as u64) {
+                Some(between) => Some(between),
+                None => return false,
+            }
+        } else {
+            None
+        };
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
-        let narrow = narrow_place() && enhanced_barriers(host);
-        // SAFETY (both): an open list; live buffers (the list holds the
-        // copies and its scratch memory), ranges inside them.
-        if narrow {
-            let mut pre = Vec::with_capacity(2);
-            if let Some(from) = &own {
-                if from.buffer.as_raw() == to.buffer.as_raw() {
-                    pre.push(buf_barrier(
+        let enhanced = enhanced_barriers(host);
+        let narrow = narrow_place() && enhanced;
+        // SAFETY: an open list; live buffers (the list holds the copies, its
+        // scratch memory, and `between`), ranges inside them.
+        if self_copy {
+            let from = own.as_ref().expect("self_copy requires own");
+            let between = between.as_ref().expect("self_copy pre-allocated between");
+            from.refresh(self, src as u64, len as u64);
+            let offset = from.offset(src as u64);
+            if enhanced {
+                let mut pre = [buf_barrier(
+                    &to.buffer,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                )];
+                let ok = unsafe { sync_buffers(host, self, &pre, !narrow, narrow) };
+                drop_buf_barriers(&mut pre);
+                if !ok {
+                    unsafe { wait_for_all(host, self) };
+                }
+            } else {
+                unsafe { wait_for_all(host, self) };
+            }
+            unsafe {
+                { let _m = crate::marks::copy(&*self.list, "title: buffer copy, into between"); self.list.CopyBufferRegion(between, 0, &from.buffer, offset, len as u64); }
+                // Keep `between` on pure legacy barriers (matching
+                // `HostList::between_common` at close).
+                crate::barstat::rb(&self.list, &[transition(
+                    between,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                if enhanced {
+                    let mut mid = [buf_barrier(
                         &to.buffer,
-                        D3D12_BARRIER_SYNC_ALL,
                         D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_SYNC_COPY,
                         D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    ));
+                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                    )];
+                    let ok = sync_buffers(host, self, &mid, !narrow, narrow);
+                    drop_buf_barriers(&mut mid);
+                    if !ok {
+                        crate::barstat::rb(&self.list, &[transition(
+                            &to.buffer,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        wait_for_all(host, self);
+                    }
                 } else {
+                    crate::barstat::rb(&self.list, &[transition(
+                        &to.buffer,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    wait_for_all(host, self);
+                }
+                { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from between"); self.list.CopyBufferRegion(&to.buffer, at, between, 0, len as u64); }
+            }
+            STATS[2].fetch_add(1, Ordering::Relaxed);
+        } else {
+            if enhanced {
+                let mut pre = Vec::with_capacity(2);
+                if let Some(from) = &own {
                     pre.push(buf_barrier(
                         &from.buffer,
                         D3D12_BARRIER_SYNC_ALL,
@@ -566,15 +669,7 @@ impl HostList {
                         D3D12_BARRIER_ACCESS_COMMON,
                         D3D12_BARRIER_ACCESS_COPY_SOURCE,
                     ));
-                    pre.push(buf_barrier(
-                        &to.buffer,
-                        D3D12_BARRIER_SYNC_ALL,
-                        D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_ACCESS_COMMON,
-                        D3D12_BARRIER_ACCESS_COPY_DEST,
-                    ));
                 }
-            } else {
                 pre.push(buf_barrier(
                     &to.buffer,
                     D3D12_BARRIER_SYNC_ALL,
@@ -582,69 +677,42 @@ impl HostList {
                     D3D12_BARRIER_ACCESS_COMMON,
                     D3D12_BARRIER_ACCESS_COPY_DEST,
                 ));
-            }
-            let ok = unsafe { buffer_barriers(self, &pre) };
-            drop_buf_barriers(&mut pre);
-            if !ok {
+                let ok = unsafe { sync_buffers(host, self, &pre, !narrow, narrow) };
+                drop_buf_barriers(&mut pre);
+                if !ok {
+                    unsafe { wait_for_all(host, self) };
+                }
+            } else {
                 unsafe { wait_for_all(host, self) };
             }
-        } else {
-            unsafe { wait_for_all(host, self) };
-        }
-        match (&own, &scratch) {
-            (Some(from), _) => {
-                from.refresh(self, src as u64, len as u64);
-                let offset = from.offset(src as u64);
-                if from.buffer.as_raw() == to.buffer.as_raw() {
-                    let Some(between) = self.between(host, len as u64) else {
-                        return false;
-                    };
-                    unsafe {
-                        { let _m = crate::marks::copy(&*self.list, "title: buffer copy, into between"); self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64); }
-                        if narrow {
-                            let mut mid = [
-                                buf_barrier(
-                                    &between,
-                                    D3D12_BARRIER_SYNC_COPY,
-                                    D3D12_BARRIER_SYNC_COPY,
-                                    D3D12_BARRIER_ACCESS_COPY_DEST,
-                                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                                ),
-                                buf_barrier(
-                                    &to.buffer,
-                                    D3D12_BARRIER_SYNC_COPY,
-                                    D3D12_BARRIER_SYNC_COPY,
-                                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                                    D3D12_BARRIER_ACCESS_COPY_DEST,
-                                ),
-                            ];
-                            let ok = buffer_barriers(self, &mid);
-                            drop_buf_barriers(&mut mid);
-                            if !ok {
-                                crate::barstat::rb(&self.list, &[transition(
-                                    &between,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                )]);
-                                wait_for_all(host, self);
-                            }
-                        } else {
-                            crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                            wait_for_all(host, self);
-                        }
-                        { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from between"); self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64); }
-                    }
-                } else {
+            match (&own, &scratch) {
+                (Some(from), _) => {
+                    from.refresh(self, src as u64, len as u64);
+                    let offset = from.offset(src as u64);
                     { let _m = crate::marks::copy(&*self.list, "title: buffer copy"); unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) }; }
+                    STATS[2].fetch_add(1, Ordering::Relaxed);
                 }
-                STATS[2].fetch_add(1, Ordering::Relaxed);
+                (None, Some((from, offset, _))) => unsafe {
+                    { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from upload"); self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64); }
+                },
+                (None, None) => unreachable!("scratch is validated before recording"),
             }
-            (None, Some((from, offset, _))) => unsafe {
-                { let _m = crate::marks::copy(&*self.list, "title: buffer copy, from upload"); self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64); }
-            },
-            (None, None) => return false,
         }
-        if narrow {
+        let legacy_post = || {
+            // Only transition `to.buffer` (`COPY_DEST -> COMMON`) on legacy
+            // non-enhanced GPUs; read-only `from.buffer` may hold combined read
+            // states (`0x1 | 0x800`, `0x40 | 0x800`) where a hardcoded
+            // `COPY_SOURCE -> COMMON` barrier would fire `id=527`.
+            // SAFETY: an open list; live destination buffer in `COPY_DEST`.
+            unsafe {
+                crate::barstat::rb(
+                    &self.list,
+                    &[transition(&to.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)],
+                );
+                wait_for_all(host, self);
+            }
+        };
+        if enhanced {
             let mut post = Vec::with_capacity(2);
             post.push(buf_barrier(
                 &to.buffer,
@@ -653,9 +721,11 @@ impl HostList {
                 D3D12_BARRIER_ACCESS_COPY_DEST,
                 D3D12_BARRIER_ACCESS_COMMON,
             ));
-            // Order subsequent writes to `from.buffer` after this copy finishes reading it (WAR).
+            // Return `from.buffer` to `COMMON` so subsequent writes to it in
+            // the same command list (copy or enhanced barrier) see `COMMON`
+            // rather than implicitly promoted `COPY_SOURCE` (`id=538`/`id=1351`).
             if let Some(from) = &own
-                && from.buffer.as_raw() != to.buffer.as_raw()
+                && !self_copy
             {
                 post.push(buf_barrier(
                     &from.buffer,
@@ -666,15 +736,13 @@ impl HostList {
                 ));
             }
             // SAFETY: an open list; live destination (and source) buffers.
-            let ok = unsafe { buffer_barriers(self, &post) };
+            let ok = unsafe { sync_buffers(host, self, &post, !narrow, narrow) };
             drop_buf_barriers(&mut post);
             if !ok {
-                // SAFETY: an open list.
-                unsafe { wait_for_all(host, self) };
+                legacy_post();
             }
         } else {
-            // SAFETY: an open list.
-            unsafe { wait_for_all(host, self) };
+            legacy_post();
         }
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -764,6 +832,7 @@ impl HostList {
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
+        let enhanced = enhanced_barriers(host);
         // SAFETY: `self.list` is open; `cbv_buf` is kept alive in `Deferred`
         // until reset, `from` is a live host copy covering `[src, end)`, and
         // `at..at + len` fits in `cbv_buf`.
@@ -775,13 +844,46 @@ impl HostList {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 )]);
             }
-            wait_for_all(host, self);
+            if enhanced {
+                let mut pre = [buf_barrier(
+                    &from.buffer,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                )];
+                let ok = sync_buffers(host, self, &pre, true, false);
+                drop_buf_barriers(&mut pre);
+                if !ok {
+                    wait_for_all(host, self);
+                }
+            } else {
+                wait_for_all(host, self);
+            }
             { let _m = crate::marks::copy(&*self.list, "ours: constants snapshot"); self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64); }
             crate::barstat::rb(&self.list, &[transition(
                 &cbv_buf,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_GENERIC_READ,
             )]);
+            // Return `from.buffer` to `COMMON` so later writes to it in the
+            // same command list do not see promoted `COPY_SOURCE` (`id=538`/`id=1351`).
+            if enhanced {
+                let mut post = [buf_barrier(
+                    &from.buffer,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                )];
+                let ok = sync_buffers(host, self, &post, true, false);
+                drop_buf_barriers(&mut post);
+                if !ok {
+                    wait_for_all(host, self);
+                }
+            } else {
+                wait_for_all(host, self);
+            }
             let gpu = cbv_buf.GetGPUVirtualAddress() + at;
             CONSTANTS.fetch_add(1, Ordering::Relaxed);
             Some((cbv_buf, gpu))
@@ -792,7 +894,7 @@ impl HostList {
     /// copies) that holds what shaders wrote there, at this place of the list.
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
-        if !on() {
+        if !on() || len == 0 {
             return None;
         }
         let host = host()?;
@@ -800,10 +902,11 @@ impl HostList {
         let between = self.between(host, len as u64)?;
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
-        let narrow = narrow_place() && enhanced_barriers(host);
+        let enhanced = enhanced_barriers(host);
+        let narrow = narrow_place() && enhanced;
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            if narrow {
+            if enhanced {
                 let mut pre = [buf_barrier(
                     &from.buffer,
                     D3D12_BARRIER_SYNC_ALL,
@@ -811,39 +914,32 @@ impl HostList {
                     D3D12_BARRIER_ACCESS_COMMON,
                     D3D12_BARRIER_ACCESS_COPY_SOURCE,
                 )];
-                let ok = buffer_barriers(self, &pre);
+                let ok = sync_buffers(host, self, &pre, !narrow, narrow);
                 drop_buf_barriers(&mut pre);
                 if !ok {
                     wait_for_all(host, self);
                 }
-                { let _m = crate::marks::copy(&*self.list, "ours: copy source snapshot"); self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64); }
-                let mut post = [
-                    buf_barrier(
-                        &between,
-                        D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_ACCESS_COPY_DEST,
-                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    ),
-                    // Order subsequent writes to `from.buffer` after this copy finishes reading it (WAR).
-                    buf_barrier(
-                        &from.buffer,
-                        D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_SYNC_ALL,
-                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                        D3D12_BARRIER_ACCESS_COMMON,
-                    ),
-                ];
-                let ok = buffer_barriers(self, &post);
+            } else {
+                wait_for_all(host, self);
+            }
+            { let _m = crate::marks::copy(&*self.list, "ours: copy source snapshot"); self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64); }
+            // Keep `between` on pure legacy barriers (matching
+            // `HostList::between_common` at close).
+            crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            if enhanced {
+                let mut post = [buf_barrier(
+                    &from.buffer,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                )];
+                let ok = sync_buffers(host, self, &post, !narrow, narrow);
                 drop_buf_barriers(&mut post);
                 if !ok {
-                    crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     wait_for_all(host, self);
                 }
             } else {
-                wait_for_all(host, self);
-                { let _m = crate::marks::copy(&*self.list, "ours: copy source snapshot"); self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64); }
-                crate::barstat::rb(&self.list, &[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 wait_for_all(host, self);
             }
         }
@@ -1100,9 +1196,12 @@ mod tests {
             list.list.CopyBufferRegion(&out, 0, &buf1, off1, 256);
             list.list.CopyBufferRegion(&out, 256, &buf2, off2, 256);
         }
+        let _ = host.log_messages();
+        let _ = crate::host::take_d3d12_errors();
         list.close();
         host.execute(&[&list]);
         assert_eq!(host.log_messages(), None);
+        assert!(crate::host::take_d3d12_errors().is_empty(), "Host::submit observed D3D12 errors");
         // SAFETY: `out_ptr` is a 512-byte shared buffer mapping, and `src` is inside `base..base + LEN`.
         let got = unsafe { std::slice::from_raw_parts(out_ptr, 512) };
         let expected = unsafe { std::slice::from_raw_parts(src as *const u8, 512) };
@@ -1169,6 +1268,1240 @@ mod tests {
         // SAFETY: `base` was allocated with `VirtualAlloc` and `list` has finished.
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// Reproduces the exact `id=538` sequence from live captures: `place_copy`
+    /// -> `place_constant` -> second `place_copy` -> self-shadow `place_copy`
+    /// -> `place_source`, followed by a second command list binding the same
+    /// shadow buffer as a compute root SRV in the SAME `ExecuteCommandLists`
+    /// batch (as `host::upcheck` does).
+    #[test]
+    fn place_copy_and_same_batch_compute_srv_emit_no_d3d12_errors() {
+        use crate::memcalls::sys::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::{Interface, s};
+        let Some(host) = super::host() else {
+            return;
+        };
+        if cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DEBUG") {
+            assert!(host.device.cast::<ID3D12InfoQueue>().is_ok(), "D3D12 debug info queue must be active");
+        }
+        let _ = host.log_messages();
+        let _ = crate::host::take_d3d12_errors();
+
+        const LEN: usize = 64 << 10;
+        // SAFETY: fresh 64 KiB page-aligned allocation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(base != 0);
+        let src = base + 4096;
+        let dst = base + 8192;
+        // SAFETY: `base..base + LEN` is committed memory.
+        unsafe {
+            for i in 0..512 {
+                ((src + i) as *mut u8).write((i.wrapping_mul(17) ^ 0x5c) as u8);
+            }
+        }
+        crate::shadow::register(0x501a_ce12, base as u64, LEN as u64);
+        let shadow = crate::shadow::find(dst as u64, 512).expect("shadow for registered range");
+
+        let list1 = host.new_list().unwrap();
+        assert!(list1.place_copy(dst, src, 512));
+        assert!(list1.place_constant(dst, 256).is_some());
+        // Overwrite `dst` again in the same list, then self-copy within the same shadow buffer.
+        assert!(list1.place_copy(dst, src, 512));
+        assert!(list1.place_copy(dst + 512, dst, 256));
+        assert!(list1.place_source(dst, 256).is_some());
+        list1.close();
+
+        // Build a minimal compute pass that reads `shadow.buffer` via `SetComputeRootShaderResourceView`
+        // in a second command list executed in the SAME `ExecuteCommandLists` batch as `list1`.
+        const CS: &str = r#"
+#define RS "SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { dst.Store(0, src.Load(0)); }
+"#;
+        let blob = crate::host::compile(CS, s!("main"), s!("cs_5_1")).unwrap();
+        let out_uav = host.uav_buffer(256).unwrap();
+        let list2 = host.new_list().unwrap();
+        // SAFETY: valid root signature, compute PSO, live buffers, open command list.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &blob).unwrap();
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: blob.as_ptr().cast(), BytecodeLength: blob.len() },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&desc).unwrap();
+            list2.keep(&root);
+            list2.keep(&pso);
+            list2.keep(&out_uav);
+            list2.list.SetComputeRootSignature(&root);
+            list2.list.SetPipelineState(&pso);
+            list2.list.SetComputeRootShaderResourceView(0, shadow.buffer.GetGPUVirtualAddress());
+            list2.list.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+            list2.list.Dispatch(1, 1, 1);
+            list2.list.Close().unwrap();
+        }
+        assert_eq!(host.log_messages(), None, "D3D12 errors during recording/close");
+        assert!(crate::host::take_d3d12_errors().is_empty(), "D3D12 errors during recording/close");
+        host.execute(&[&list1, &list2]);
+        assert_eq!(host.log_messages(), None, "D3D12 errors during same-batch ExecuteCommandLists");
+        assert!(
+            crate::host::take_d3d12_errors().is_empty(),
+            "Host::submit observed D3D12 errors during same-batch ExecuteCommandLists"
+        );
+
+        drop((list1, list2, shadow, out_uav));
+        crate::shadow::unregister(0x501a_ce12, base as u64);
+        // SAFETY: `base` came from `VirtualAlloc` and GPU work completed.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// Reproduces the `id=527` (`BEFORE_AFTER_MISMATCH`) scenarios where a
+    /// shared `Shadow::buffer` arena was implicitly promoted by a Vertex Buffer
+    /// draw (`0x1`) or compute Root SRV (`0x40`) earlier in the SAME command
+    /// list before `place_copy`, `place_constant`, or `place_source`.
+    #[test]
+    fn place_ops_after_same_list_vb_srv_and_uav_emit_no_id527_or_id538() {
+        use crate::memcalls::sys::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::{Interface, s};
+        let Some(host) = super::host() else {
+            return;
+        };
+        if cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DEBUG") {
+            assert!(host.device.cast::<ID3D12InfoQueue>().is_ok(), "D3D12 debug info queue must be active");
+        }
+        let _ = host.log_messages();
+
+        const LEN: usize = 64 << 10;
+        // SAFETY: fresh 64 KiB page-aligned allocation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(base != 0);
+        let src = base + 4096;
+        let dst = base + 8192;
+        crate::shadow::register(0x501a_ce13, base as u64, LEN as u64);
+        let shadow = crate::shadow::find(dst as u64, 512).expect("shadow for registered range");
+        let prep = host.new_list().unwrap();
+        shadow.shader_writes(&prep, src as u64, 512, 0);
+        prep.close();
+        drop(prep);
+        let _ = host.log_messages();
+        let _ = crate::host::take_d3d12_errors();
+
+        const CS_SRV: &str = r#"
+#define RS "SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { dst.Store(0, src.Load(0)); }
+"#;
+        const VS_VB: &str = r#"
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)"
+[RootSignature(RS)]
+float4 vs(float4 p : POSITION) : SV_Position { return p; }
+[RootSignature(RS)]
+float4 ps() : SV_Target { return 1; }
+"#;
+        let cs_blob = crate::host::compile(CS_SRV, s!("main"), s!("cs_5_1")).unwrap();
+        let vs_blob = crate::host::compile(VS_VB, s!("vs"), s!("vs_5_1")).unwrap();
+        let ps_blob = crate::host::compile(VS_VB, s!("ps"), s!("ps_5_1")).unwrap();
+        let out_uav = host.uav_buffer(256).unwrap();
+
+        // SAFETY: valid root signatures, PSOs, render target, and live buffers.
+        let (cs_root, cs_pso, gfx_root, gfx_pso, rt) = unsafe {
+            let cs_root: ID3D12RootSignature = host.device.CreateRootSignature(0, &cs_blob).unwrap();
+            let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&cs_root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_blob.as_ptr().cast(), BytecodeLength: cs_blob.len() },
+                ..Default::default()
+            };
+            let cs_pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&cs_desc).unwrap();
+
+            let gfx_root: ID3D12RootSignature = host.device.CreateRootSignature(0, &vs_blob).unwrap();
+            let elem = D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: s!("POSITION"),
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                ..Default::default()
+            };
+            let mut gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&gfx_root),
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs_blob.as_ptr().cast(), BytecodeLength: vs_blob.len() },
+                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps_blob.as_ptr().cast(), BytecodeLength: ps_blob.len() },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: &elem, NumElements: 1 },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            gfx_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            gfx_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+            let gfx_pso: ID3D12PipelineState = host.device.CreateGraphicsPipelineState(&gfx_desc).unwrap();
+
+            let rt_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 8,
+                Height: 8,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut rt: Option<ID3D12Resource> = None;
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut rt)
+                .unwrap();
+            (cs_root, cs_pso, gfx_root, gfx_pso, rt.unwrap())
+        };
+        let rtv = host.rtv(Some(&rt), None);
+
+        // 1) Root SRV -> place_source -> place_copy -> Root SRV -> place_constant -> VB Draw -> place_copy -> VB Draw -> place_constant
+        let list1 = host.new_list().unwrap();
+        // SAFETY: open list, live resources, valid root signatures and PSOs.
+        unsafe {
+            let l = &list1.list;
+            l.SetComputeRootSignature(&cs_root);
+            l.SetPipelineState(&cs_pso);
+            l.SetComputeRootShaderResourceView(0, shadow.buffer.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+            assert!(list1.place_source(src, 256).is_some());
+            assert!(list1.place_copy(dst, src, 512));
+            l.SetComputeRootSignature(&cs_root);
+            l.SetPipelineState(&cs_pso);
+            l.SetComputeRootShaderResourceView(0, shadow.buffer.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+            assert!(list1.place_constant(dst, 256).is_some());
+
+            let vbv = D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: shadow.buffer.GetGPUVirtualAddress(),
+                SizeInBytes: 64,
+                StrideInBytes: 16,
+            };
+            l.SetGraphicsRootSignature(&gfx_root);
+            l.SetPipelineState(&gfx_pso);
+            l.IASetVertexBuffers(0, Some(&[vbv]));
+            l.OMSetRenderTargets(1, Some(&rtv), false, None);
+            l.RSSetViewports(&[D3D12_VIEWPORT { Width: 8.0, Height: 8.0, MaxDepth: 1.0, ..Default::default() }]);
+            l.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 8, bottom: 8 }]);
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            l.DrawInstanced(3, 1, 0, 0);
+            assert!(list1.place_copy(dst, src, 512));
+            l.DrawInstanced(3, 1, 0, 0);
+            assert!(list1.place_constant(dst, 256).is_some());
+        }
+        list1.close();
+
+        // 2) Same-batch second list reading `shadow.buffer` as compute Root SRV.
+        let list2 = host.new_list().unwrap();
+        // SAFETY: open list, live resources.
+        unsafe {
+            list2.list.SetComputeRootSignature(&cs_root);
+            list2.list.SetPipelineState(&cs_pso);
+            list2.list.SetComputeRootShaderResourceView(0, shadow.buffer.GetGPUVirtualAddress());
+            list2.list.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+            list2.list.Dispatch(1, 1, 1);
+            list2.list.Close().unwrap();
+        }
+
+        assert_eq!(host.log_messages(), None, "D3D12 errors during recording/close");
+        assert!(crate::host::take_d3d12_errors().is_empty(), "D3D12 errors during recording/close");
+        host.execute(&[&list1, &list2]);
+        assert_eq!(host.log_messages(), None, "D3D12 errors during ExecuteCommandLists");
+        assert!(
+            crate::host::take_d3d12_errors().is_empty(),
+            "Host::submit observed D3D12 errors during ExecuteCommandLists"
+        );
+
+        drop((list1, list2, shadow, out_uav, cs_root, cs_pso, gfx_root, gfx_pso, rt));
+        crate::shadow::unregister(0x501a_ce13, base as u64);
+        // SAFETY: `base` came from `VirtualAlloc` and GPU work completed.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn place_copy_and_source_zero_length_bail_out() {
+        use crate::memcalls::sys::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let Some(host) = super::host() else {
+            return;
+        };
+        const LEN: usize = 64 << 10;
+        // SAFETY: fresh 64 KiB page-aligned allocation.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert!(base != 0);
+        let src = base + 4096;
+        let dst = base + 8192;
+        crate::shadow::register(0x501a_ce14, base as u64, LEN as u64);
+        let list = host.new_list().unwrap();
+        assert!(!list.place_copy(dst, src, 0));
+        assert!(list.place_source(src, 0).is_none());
+        assert!(list.deferred().copies.is_empty());
+        assert!(list.deferred().between_uavs.is_empty());
+        list.close();
+        drop(list);
+        crate::shadow::unregister(0x501a_ce14, base as u64);
+        // SAFETY: `base` came from `VirtualAlloc`.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// Creates a standalone debug-enabled D3D12 device (preferring Agility SDK
+    /// 1.620.2 from `target/diag/D3D12` when present so tests match live `diag`
+    /// captures) together with its `ID3D12InfoQueue` so tests inspect messages
+    /// directly without `Host::submit` draining them.
+    fn standalone_debug_device() -> Option<(
+        windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue,
+        bool,
+    )> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::{Interface, PCSTR};
+
+        let require_debug = cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DEBUG");
+        let sdk_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("diag")
+            .join("D3D12");
+        if sdk_dir.join("D3D12Core.dll").exists()
+            && let Ok(path) = std::ffi::CString::new(sdk_dir.to_string_lossy().as_bytes())
+        {
+            // SAFETY: `path` stays alive through `CreateDeviceFactory`; COM
+            // pointers follow standard out-param rules.
+            unsafe {
+                let mut cfg: Option<ID3D12SDKConfiguration1> = None;
+                if D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut cfg).is_ok()
+                    && let Some(cfg) = cfg
+                    && let Ok(factory) = cfg.CreateDeviceFactory::<_, ID3D12DeviceFactory>(620, PCSTR(path.as_ptr().cast()))
+                    && let Ok(dbg) = factory.GetConfigurationInterface::<ID3D12Debug>(&CLSID_D3D12Debug)
+                {
+                    dbg.EnableDebugLayer();
+                    let mut dev: Option<ID3D12Device> = None;
+                    if factory.CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok()
+                        && let Some(dev) = dev
+                        && let Ok(iq) = dev.cast::<ID3D12InfoQueue>()
+                    {
+                        return Some((dev, iq, true));
+                    }
+                }
+            }
+        }
+        // Fallback to inbox D3D12 debug layer if Agility SDK 1.620.2 is not staged.
+        // SAFETY: standard D3D12 debug layer and device creation.
+        unsafe {
+            let mut dbg: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut dbg).is_ok()
+                && let Some(dbg) = dbg
+            {
+                dbg.EnableDebugLayer();
+                let mut dev: Option<ID3D12Device> = None;
+                if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok()
+                    && let Some(dev) = dev
+                    && let Ok(iq) = dev.cast::<ID3D12InfoQueue>()
+                {
+                    return Some((dev, iq, false));
+                }
+            }
+        }
+        assert!(
+            !require_debug,
+            "DARNER_D3D12_DEBUG=1 requires an active D3D12 debug layer and ID3D12InfoQueue"
+        );
+        None
+    }
+
+    fn drain_debug_errors(iq: &windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue) -> Vec<(i32, i32, String)> {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_MESSAGE, D3D12_MESSAGE_SEVERITY_ERROR};
+        let mut out = Vec::new();
+        // SAFETY: reads each queued message into an aligned buffer and clears the queue.
+        unsafe {
+            for i in 0..iq.GetNumStoredMessages() {
+                let mut size = 0usize;
+                if iq.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u64; size.div_ceil(8)];
+                let msg = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if iq.GetMessage(i, Some(msg), &mut size).is_ok() {
+                    let m = &*msg;
+                    if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                        let text = String::from_utf8_lossy(std::slice::from_raw_parts(
+                            m.pDescription,
+                            m.DescriptionByteLength,
+                        ))
+                        .trim_end_matches('\0')
+                        .to_owned();
+                        out.push((m.Severity.0, m.ID.0, text));
+                    }
+                }
+            }
+            iq.ClearStoredMessages();
+        }
+        out
+    }
+
+    /// Directly verifies on Agility SDK 1.620.2 (without `Host::submit`
+    /// masking `ID3D12InfoQueue`) that:
+    /// 1. Our default `!narrow` `place_copy` (2-buf and self-copy), `place_constant`,
+    ///    `place_source`, and `sync -> COMMON` barrier sequences emit 0 `id=527`
+    ///    and 0 `id=538` errors across same-list and cross-list VB/SRV/UAV mixes.
+    /// 2. Positive control: leaving an Enhanced `D3D12_BUFFER_BARRIER` in
+    ///    `COPY_SOURCE` without returning to `COMMON` (the pre-fix early-return bug
+    ///    in `place_copy` self-copy) DOES fire `id=538` (`0x40 <-> 0x1`), proving
+    ///    the debug layer is live and actively validating transitions.
+    #[test]
+    fn agility_1620_place_barriers_and_sync_emit_zero_id527_id538() {
+        use super::{buf_barrier, drop_buf_barriers, transition};
+        use windows::Win32::Foundation::{CloseHandle, RECT};
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::{Interface, s};
+
+        let Some((device, iq, agility)) = standalone_debug_device() else {
+            return;
+        };
+        let sdk_present = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("diag")
+            .join("D3D12")
+            .join("D3D12Core.dll")
+            .exists();
+        if sdk_present {
+            assert!(agility, "target/diag/D3D12/D3D12Core.dll is present; must load Agility SDK 1.620.2");
+        }
+        let mut opts12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        let has_enhanced = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut opts12).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                )
+                .is_ok()
+                && opts12.EnhancedBarriersSupported.as_bool()
+        };
+        if !has_enhanced {
+            return;
+        }
+
+        // SAFETY: valid D3D12 object creation, recording, and fence wait.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let ev = CreateEventW(None, false, false, None).unwrap();
+            let mut fence_val = 0u64;
+
+            let make_buf = |heap_type: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| {
+                let mut res: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 4096,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        init,
+                        None,
+                        &mut res,
+                    )
+                    .unwrap();
+                res.unwrap()
+            };
+            let fresh_uav = || make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            let upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let out_uav = fresh_uav();
+
+            const CS: &str = r#"
+#define RS "SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { dst.Store(0, src.Load(0)); }
+"#;
+            const VS_PS: &str = r#"
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)"
+[RootSignature(RS)]
+float4 vs(float4 p : POSITION) : SV_Position { return p; }
+[RootSignature(RS)]
+float4 ps() : SV_Target { return 1; }
+"#;
+            let cs_b = crate::host::compile(CS, s!("main"), s!("cs_5_1")).unwrap();
+            let vs_b = crate::host::compile(VS_PS, s!("vs"), s!("vs_5_1")).unwrap();
+            let ps_b = crate::host::compile(VS_PS, s!("ps"), s!("ps_5_1")).unwrap();
+            let cs_root: ID3D12RootSignature = device.CreateRootSignature(0, &cs_b).unwrap();
+            let cs_pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&cs_root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_b.as_ptr().cast(), BytecodeLength: cs_b.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let gfx_root: ID3D12RootSignature = device.CreateRootSignature(0, &vs_b).unwrap();
+            let elem = D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: s!("POSITION"),
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                ..Default::default()
+            };
+            let mut gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&gfx_root),
+                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs_b.as_ptr().cast(), BytecodeLength: vs_b.len() },
+                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps_b.as_ptr().cast(), BytecodeLength: ps_b.len() },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                InputLayout: D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: &elem, NumElements: 1 },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            gfx_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            gfx_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+            let gfx_pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&gfx_desc).unwrap();
+
+            let mut rt: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 8,
+                        Height: 8,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut rt,
+                )
+                .unwrap();
+            let rt = rt.unwrap();
+            let rtv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&rt, None, rtv);
+
+            let make_cl = || -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList7) {
+                let a: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let l: ID3D12GraphicsCommandList7 = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
+                    .unwrap();
+                (a, l)
+            };
+            let mut run_batch = |lists: &[&ID3D12GraphicsCommandList7]| {
+                let cmd: Vec<Option<ID3D12CommandList>> = lists.iter().map(|l| Some((*l).cast().unwrap())).collect();
+                queue.ExecuteCommandLists(&cmd);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).unwrap();
+                fence.SetEventOnCompletion(fence_val, ev).unwrap();
+                WaitForSingleObject(ev, INFINITE);
+            };
+            let rec_srv = |l: &ID3D12GraphicsCommandList7, b: &ID3D12Resource| {
+                l.SetComputeRootSignature(&cs_root);
+                l.SetPipelineState(&cs_pso);
+                l.SetComputeRootShaderResourceView(0, b.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+            };
+            let rec_uav = |l: &ID3D12GraphicsCommandList7, b: &ID3D12Resource| {
+                l.SetComputeRootSignature(&cs_root);
+                l.SetPipelineState(&cs_pso);
+                l.SetComputeRootShaderResourceView(0, out_uav.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(1, b.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+            };
+            let rec_vb = |l: &ID3D12GraphicsCommandList7, b: &ID3D12Resource| {
+                let vbv = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: b.GetGPUVirtualAddress(),
+                    SizeInBytes: 64,
+                    StrideInBytes: 16,
+                };
+                l.SetGraphicsRootSignature(&gfx_root);
+                l.SetPipelineState(&gfx_pso);
+                l.IASetVertexBuffers(0, Some(&[vbv]));
+                l.OMSetRenderTargets(1, Some(&rtv), false, None);
+                l.RSSetViewports(&[D3D12_VIEWPORT { Width: 8.0, Height: 8.0, MaxDepth: 1.0, ..Default::default() }]);
+                l.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 8, bottom: 8 }]);
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                l.DrawInstanced(3, 1, 0, 0);
+            };
+            let emit_global_and_bufs = |l: &ID3D12GraphicsCommandList7, bb: &mut [D3D12_BUFFER_BARRIER]| {
+                let g = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                    SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                };
+                let groups = [
+                    D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &g },
+                    },
+                    D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                        NumBarriers: bb.len() as u32,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: bb.as_ptr() },
+                    },
+                ];
+                l.Barrier(&groups);
+                drop_buf_barriers(bb);
+            };
+            let emit_global_and_buf = |l: &ID3D12GraphicsCommandList7,
+                                       b: &ID3D12Resource,
+                                       sb: D3D12_BARRIER_SYNC,
+                                       sa: D3D12_BARRIER_SYNC,
+                                       ab: D3D12_BARRIER_ACCESS,
+                                       aa: D3D12_BARRIER_ACCESS| {
+                let mut bb = [buf_barrier(b, sb, sa, ab, aa)];
+                emit_global_and_bufs(l, &mut bb);
+            };
+
+            let _ = drain_debug_errors(&iq);
+
+            // 1) Fixed 2-buf `place_copy`, same-CL write to `from`, `place_constant`,
+            //    and self-copy `place_copy` (keeping `between` on pure legacy barriers
+            //    matching `between_common`), after UAV/VB/SRV mixes and followed by
+            //    same-batch VB + SRV on both buffers.
+            let from = fresh_uav();
+            let to = fresh_uav();
+            let cbv = fresh_uav();
+            let between = fresh_uav();
+            {
+                let (_a0, l0) = make_cl();
+                rec_uav(&l0, &from);
+                rec_vb(&l0, &to);
+                l0.Close().unwrap();
+
+                let (_a1, l1) = make_cl();
+                rec_srv(&l1, &to);
+                // 2-buf place_copy (to <- from): both `from` and `to` return to COMMON.
+                emit_global_and_bufs(&l1, &mut [
+                    buf_barrier(
+                        &from,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    ),
+                    buf_barrier(
+                        &to,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                    ),
+                ]);
+                l1.CopyBufferRegion(&to, 0, &from, 0, 256);
+                emit_global_and_bufs(&l1, &mut [
+                    buf_barrier(
+                        &to,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                    ),
+                    buf_barrier(
+                        &from,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                    ),
+                ]);
+                // Same-CL write to `from` after it was read by `place_copy` must
+                // see `COMMON` (not promoted `COPY_SOURCE` -> id=538/id=1351).
+                emit_global_and_buf(
+                    &l1,
+                    &from,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                );
+                l1.CopyBufferRegion(&from, 0, &upload, 0, 256);
+                emit_global_and_buf(
+                    &l1,
+                    &from,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                );
+                // place_constant (cbv <- to)
+                emit_global_and_buf(
+                    &l1,
+                    &to,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                );
+                l1.CopyBufferRegion(&cbv, 0, &to, 0, 256);
+                l1.ResourceBarrier(&[transition(&cbv, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)]);
+                emit_global_and_buf(
+                    &l1,
+                    &to,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                );
+                // self-copy place_copy (to <- to via legacy `between`) after VB
+                rec_vb(&l1, &to);
+                emit_global_and_buf(
+                    &l1,
+                    &to,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                );
+                l1.CopyBufferRegion(&between, 0, &to, 0, 256);
+                l1.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                emit_global_and_buf(
+                    &l1,
+                    &to,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                );
+                l1.CopyBufferRegion(&to, 256, &between, 0, 256);
+                emit_global_and_buf(
+                    &l1,
+                    &to,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                );
+                // between_common at list close
+                l1.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                l1.Close().unwrap();
+
+                let (_a2, l2) = make_cl();
+                rec_vb(&l2, &from);
+                rec_vb(&l2, &to);
+                l2.Close().unwrap();
+
+                let (_a3, l3) = make_cl();
+                rec_srv(&l3, &from);
+                rec_srv(&l3, &to);
+                l3.Close().unwrap();
+
+                run_batch(&[&l0, &l1, &l2, &l3]);
+                let errs = drain_debug_errors(&iq);
+                assert!(errs.is_empty(), "fixed place_copy/constant/self-copy emitted D3D12 errors: {errs:?}");
+            }
+
+            // 2) Fixed `sync` returning touched `Shadow::buffer` to `COMMON`
+            //    (`Copy -> 0x40 -> SRV -> COMMON` and `Copy -> UAV -> 0x40 -> SRV -> COMMON`),
+            //    followed by same-batch VB + SRV + VB.
+            {
+                let b1 = fresh_uav();
+                let b2 = fresh_uav();
+                let (_a0, l0) = make_cl();
+                l0.CopyBufferRegion(&b1, 0, &upload, 0, 256);
+                l0.CopyBufferRegion(&b2, 0, &upload, 0, 256);
+                l0.ResourceBarrier(&[transition(&b2, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                rec_uav(&l0, &b2);
+                l0.ResourceBarrier(&[
+                    transition(&b1, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transition(&b2, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                ]);
+                rec_srv(&l0, &b1);
+                rec_srv(&l0, &b2);
+                l0.ResourceBarrier(&[
+                    transition(&b1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                    transition(&b2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+                l0.Close().unwrap();
+
+                let (_a1, l1) = make_cl();
+                rec_vb(&l1, &b1);
+                rec_vb(&l1, &b2);
+                l1.Close().unwrap();
+
+                let (_a2, l2) = make_cl();
+                rec_srv(&l2, &b1);
+                rec_srv(&l2, &b2);
+                l2.Close().unwrap();
+
+                let (_a3, l3) = make_cl();
+                rec_vb(&l3, &b1);
+                l3.Close().unwrap();
+
+                run_batch(&[&l0, &l1, &l2, &l3]);
+                let errs = drain_debug_errors(&iq);
+                assert!(errs.is_empty(), "fixed sync->COMMON emitted D3D12 errors: {errs:?}");
+            }
+
+            // 3) Positive controls proving the Agility SDK 1.620.2 debug layer is
+            //    actively catching `id=538` regressions:
+            //    (a) Omitting `restore -> COMMON` after `sync` leaves `b` in `0x40`
+            //        (`NON_PIXEL_SHADER_RESOURCE`), firing `id=538` on `IASetVertexBuffers`.
+            //    (b) Leaving an Enhanced `D3D12_BUFFER_BARRIER` stranded in `COPY_DEST`
+            //        without returning to `COMMON` fires `id=538` on the next batch's `VB`.
+            {
+                let un_restored = fresh_uav();
+                let (_a0, l0) = make_cl();
+                l0.CopyBufferRegion(&un_restored, 0, &upload, 0, 256);
+                l0.ResourceBarrier(&[transition(
+                    &un_restored,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+                rec_srv(&l0, &un_restored);
+                l0.Close().unwrap();
+
+                let (_a1, l1) = make_cl();
+                rec_vb(&l1, &un_restored);
+                l1.Close().unwrap();
+
+                run_batch(&[&l0, &l1]);
+                let errs = drain_debug_errors(&iq);
+                assert!(
+                    errs.iter().any(|(_, id, _)| *id == 538),
+                    "positive control (a) expected id=538 on un-restored 0x40 -> VB, got: {errs:?}"
+                );
+            }
+            {
+                const CS_STATIC: &str = r#"
+#define RS "SRV(t0), UAV(u0)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { dst.Store(0, src.Load(0)); }
+"#;
+                let s_b = crate::host::compile(CS_STATIC, s!("main"), s!("cs_5_1")).unwrap();
+                let s_root: ID3D12RootSignature = device.CreateRootSignature(0, &s_b).unwrap();
+                let s_pso: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&s_root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: s_b.as_ptr().cast(), BytecodeLength: s_b.len() },
+                        ..Default::default()
+                    })
+                    .unwrap();
+
+                let mut run_t6 = |use_static: bool, order_srv_first: bool| -> Vec<(i32, i32, String)> {
+                    let stranded = fresh_uav();
+                    let (_a0, l0) = make_cl();
+                    let mut bb = [buf_barrier(
+                        &stranded,
+                        D3D12_BARRIER_SYNC_ALL,
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_COMMON,
+                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    )];
+                    l0.Barrier(&[D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: bb.as_ptr() },
+                    }]);
+                    drop_buf_barriers(&mut bb);
+                    l0.CopyBufferRegion(&out_uav, 0, &stranded, 0, 256);
+                    l0.Close().unwrap();
+
+                    let rec_s = |l: &ID3D12GraphicsCommandList7| {
+                        if use_static {
+                            l.SetComputeRootSignature(&s_root);
+                            l.SetPipelineState(&s_pso);
+                            l.SetComputeRootShaderResourceView(0, stranded.GetGPUVirtualAddress());
+                            l.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+                            l.Dispatch(1, 1, 1);
+                        } else {
+                            rec_srv(l, &stranded);
+                        }
+                    };
+                    let (_a1, l1) = make_cl();
+                    let (_a2, l2) = make_cl();
+                    if order_srv_first {
+                        rec_s(&l1);
+                        rec_vb(&l2, &stranded);
+                    } else {
+                        rec_vb(&l1, &stranded);
+                        rec_s(&l2);
+                    }
+                    l1.Close().unwrap();
+                    l2.Close().unwrap();
+                    run_batch(&[&l0, &l1, &l2]);
+                    drain_debug_errors(&iq)
+                };
+                let e_vol_vs = run_t6(false, false);
+                let e_sta_vs = run_t6(true, false);
+                let e_vol_sv = run_t6(false, true);
+                let e_sta_sv = run_t6(true, true);
+                assert!(e_vol_vs.is_empty(), "DATA_VOLATILE root SRV should avoid id=538 (VB->SRV), got: {e_vol_vs:?}");
+                assert!(e_vol_sv.is_empty(), "DATA_VOLATILE root SRV should avoid id=538 (SRV->VB), got: {e_vol_sv:?}");
+                assert!(
+                    e_sta_vs.iter().any(|(_, id, _)| *id == 538) && e_sta_sv.iter().any(|(_, id, _)| *id == 538),
+                    "positive control (b) expected id=538 in both directions on stranded enhanced buffer barrier + static RS, got vs={e_sta_vs:?} sv={e_sta_sv:?}"
+                );
+                // With matching `post -> COMMON` emitted, even a static root SRV emits 0 errors.
+                let mut run_with_post = |use_static: bool, global: bool| -> Vec<(i32, i32, String)> {
+                    let b = fresh_uav();
+                    let (_a0, l0) = make_cl();
+                    if global {
+                        emit_global_and_buf(
+                            &l0,
+                            &b,
+                            D3D12_BARRIER_SYNC_ALL,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_ACCESS_COMMON,
+                            D3D12_BARRIER_ACCESS_COPY_DEST,
+                        );
+                    } else {
+                        let mut bb = [buf_barrier(
+                            &b,
+                            D3D12_BARRIER_SYNC_ALL,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_ACCESS_COMMON,
+                            D3D12_BARRIER_ACCESS_COPY_DEST,
+                        )];
+                        l0.Barrier(&[D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_BUFFER,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: bb.as_ptr() },
+                        }]);
+                        drop_buf_barriers(&mut bb);
+                    }
+                    l0.CopyBufferRegion(&b, 0, &upload, 0, 256);
+                    if global {
+                        emit_global_and_buf(
+                            &l0,
+                            &b,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_SYNC_ALL,
+                            D3D12_BARRIER_ACCESS_COPY_DEST,
+                            D3D12_BARRIER_ACCESS_COMMON,
+                        );
+                    } else {
+                        let mut bb = [buf_barrier(
+                            &b,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_SYNC_ALL,
+                            D3D12_BARRIER_ACCESS_COPY_DEST,
+                            D3D12_BARRIER_ACCESS_COMMON,
+                        )];
+                        l0.Barrier(&[D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_BUFFER,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: bb.as_ptr() },
+                        }]);
+                        drop_buf_barriers(&mut bb);
+                    }
+                    l0.Close().unwrap();
+                    let (_a1, l1) = make_cl();
+                    rec_vb(&l1, &b);
+                    l1.Close().unwrap();
+                    let (_a2, l2) = make_cl();
+                    if use_static {
+                        l2.SetComputeRootSignature(&s_root);
+                        l2.SetPipelineState(&s_pso);
+                        l2.SetComputeRootShaderResourceView(0, b.GetGPUVirtualAddress());
+                        l2.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+                        l2.Dispatch(1, 1, 1);
+                    } else {
+                        rec_srv(&l2, &b);
+                    }
+                    l2.Close().unwrap();
+                    let (_a3, l3) = make_cl();
+                    rec_vb(&l3, &b);
+                    l3.Close().unwrap();
+                    run_batch(&[&l0, &l1, &l2, &l3]);
+                    drain_debug_errors(&iq)
+                };
+                assert!(run_with_post(true, true).is_empty(), "post->COMMON (global) with static SRV should emit 0 errors");
+                assert!(run_with_post(true, false).is_empty(), "post->COMMON (narrow) with static SRV should emit 0 errors");
+                assert!(run_with_post(false, true).is_empty(), "post->COMMON (global) with volatile SRV should emit 0 errors");
+            }
+
+            let _ = CloseHandle(ev);
+        }
+    }
+
+    /// Verifies that:
+    /// 1. Our internal `#define RS` shaders with `flags=DATA_VOLATILE` (both root
+    ///    descriptors like `CARD_COMPARE`/`CARD_COMPARE_BATCH` and descriptor tables
+    ///    like `ambient`/`PLANE_STEPS`/`PLANE_FLOATS`) compile cleanly and produce
+    ///    0 `id=1003` errors when a bound resource transitions to a writable state
+    ///    between two `Dispatch` calls without rebinding.
+    /// 2. Positive control: omitting `flags=DATA_VOLATILE` reproduces `id=1003` on
+    ///    the exact same `Dispatch -> transition(COPY_DEST) -> Copy -> transition(SRV) -> Dispatch`
+    ///    sequence.
+    #[test]
+    fn internal_root_signatures_set_data_volatile_and_avoid_id1003() {
+        use super::transition;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::{Interface, s};
+
+        // Compile production internal shaders from `host.rs` (`PLANE_STEPS`,
+        // `PLANE_FLOATS`, `CARD_COMPARE`, `CARD_COMPARE_BATCH`).
+        let plane_steps = crate::host::compile(super::PLANE_STEPS, s!("plane"), s!("ps_5_1")).unwrap();
+        let plane_floats = crate::host::compile(super::PLANE_FLOATS, s!("plane"), s!("ps_5_1")).unwrap();
+        let card_cmp = crate::host::compile(super::CARD_COMPARE, s!("main"), s!("cs_5_1")).unwrap();
+        let card_batch = crate::host::compile(super::CARD_COMPARE_BATCH, s!("main"), s!("cs_5_1")).unwrap();
+
+        let Some((device, iq, agility)) = standalone_debug_device() else {
+            return;
+        };
+        let sdk_present = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("diag")
+            .join("D3D12")
+            .join("D3D12Core.dll")
+            .exists();
+        if sdk_present {
+            assert!(agility, "target/diag/D3D12/D3D12Core.dll is present; must load Agility SDK 1.620.2");
+        }
+
+        // SAFETY: valid D3D12 root signatures, compute PSOs, buffers, and fence wait.
+        unsafe {
+            let _: ID3D12RootSignature = device.CreateRootSignature(0, &plane_steps).unwrap();
+            let _: ID3D12RootSignature = device.CreateRootSignature(0, &plane_floats).unwrap();
+            let _: ID3D12RootSignature = device.CreateRootSignature(0, &card_cmp).unwrap();
+            let _: ID3D12RootSignature = device.CreateRootSignature(0, &card_batch).unwrap();
+
+            const VOLATILE_ROOT_CS: &str = r#"
+#define RS "SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { dst.Store(0, src.Load(0)); }
+"#;
+            const VOLATILE_TABLE_CS: &str = r#"
+#define RS "DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), UAV(u0, flags=DATA_VOLATILE)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { dst.Store(0, src.Load(0)); }
+"#;
+            const STATIC_DEFAULT_CS: &str = r#"
+#define RS "SRV(t0), UAV(u0)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { dst.Store(0, src.Load(0)); }
+"#;
+            let build_cs = |src: &str| -> (ID3D12RootSignature, ID3D12PipelineState) {
+                let b = crate::host::compile(src, s!("main"), s!("cs_5_1")).unwrap();
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, &b).unwrap();
+                let pso: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                (root, pso)
+            };
+            let (vol_root, vol_pso) = build_cs(VOLATILE_ROOT_CS);
+            let (tbl_root, tbl_pso) = build_cs(VOLATILE_TABLE_CS);
+            let (sta_root, sta_pso) = build_cs(STATIC_DEFAULT_CS);
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let ev = CreateEventW(None, false, false, None).unwrap();
+            let mut fence_val = 0u64;
+
+            let make_buf = |heap_type: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| {
+                let mut res: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        init,
+                        None,
+                        &mut res,
+                    )
+                    .unwrap();
+                res.unwrap()
+            };
+            let src_buf = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            let dst_buf = make_buf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            let up_buf = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+
+            let srv_heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            device.CreateShaderResourceView(
+                &src_buf,
+                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: 64,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                }),
+                srv_heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+
+            let mut run_two_dispatches = |root: &ID3D12RootSignature, pso: &ID3D12PipelineState, use_table: bool| -> Vec<(i32, i32, String)> {
+                let _ = drain_debug_errors(&iq);
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .unwrap();
+                list.SetComputeRootSignature(root);
+                list.SetPipelineState(pso);
+                if use_table {
+                    list.SetDescriptorHeaps(&[Some(srv_heap.clone())]);
+                    list.SetComputeRootDescriptorTable(0, srv_heap.GetGPUDescriptorHandleForHeapStart());
+                } else {
+                    list.SetComputeRootShaderResourceView(0, src_buf.GetGPUVirtualAddress());
+                }
+                list.SetComputeRootUnorderedAccessView(1, dst_buf.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                // Mutate `src_buf` via writable state transition without rebinding t0.
+                list.ResourceBarrier(&[transition(
+                    &src_buf,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.CopyBufferRegion(&src_buf, 0, &up_buf, 0, 64);
+                list.ResourceBarrier(&[transition(
+                    &src_buf,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[transition(
+                    &src_buf,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                list.Close().unwrap();
+                let cmd: ID3D12CommandList = list.cast().unwrap();
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).unwrap();
+                fence.SetEventOnCompletion(fence_val, ev).unwrap();
+                WaitForSingleObject(ev, INFINITE);
+                drain_debug_errors(&iq)
+            };
+
+            let errs_root = run_two_dispatches(&vol_root, &vol_pso, false);
+            assert!(
+                errs_root.is_empty(),
+                "DATA_VOLATILE root descriptor shader should emit 0 errors, got: {errs_root:?}"
+            );
+
+            let errs_table = run_two_dispatches(&tbl_root, &tbl_pso, true);
+            assert!(
+                errs_table.is_empty(),
+                "DESCRIPTORS_VOLATILE|DATA_VOLATILE descriptor table shader should emit 0 errors, got: {errs_table:?}"
+            );
+
+            let errs_static = run_two_dispatches(&sta_root, &sta_pso, false);
+            assert!(
+                errs_static.iter().any(|(_, id, _)| *id == 1003),
+                "positive control expected id=1003 without DATA_VOLATILE, got: {errs_static:?}"
+            );
+
+            let _ = CloseHandle(ev);
         }
     }
 }

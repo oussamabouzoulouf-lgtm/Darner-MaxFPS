@@ -14,7 +14,7 @@ use windows::core::s;
 use super::*;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE), UAV(u1, flags=DATA_VOLATILE), UAV(u2, flags=DATA_VOLATILE)"
 cbuffer C : register(b0) { uint words; uint call; };
 ByteAddressBuffer from : register(t0);
 RWByteAddressBuffer to : register(u0);

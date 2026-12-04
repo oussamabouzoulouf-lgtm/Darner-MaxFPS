@@ -128,6 +128,11 @@ pub(crate) struct Shadow {
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
     used: AtomicU64,
+    /// When `reclaim_loose_windows_at` first observed this loose window's
+    /// memory wholly unmapped (`crate::host::moment`, 0 while mapped): lets
+    /// `BufferSweep`-pinned unmapped windows age out past in-flight draws
+    /// even though `heap_used` keeps refreshing `used` every frame.
+    unmapped_since: AtomicU64,
     /// Of a window, the frames after the one it was made in that asked for
     /// it ([`card_late`]).
     frames: std::sync::atomic::AtomicU32,
@@ -621,6 +626,9 @@ struct Card {
     /// What the refreshes wrote into the submission's send memory
     /// (`DARNER_SEND_ONEPASS`, [`onepass`]).
     onepass: onepass::Slot,
+    /// Of a window whose card side is a reserved buffer given memory tile
+    /// by tile (`crate::sparse`, `DARNER_WINDOWS_SPARSE=1`): its tiles.
+    sparse: Option<crate::sparse::Tiles>,
 }
 
 /// Where a copy's "before" hashes lie ([`Card::before`]): a buffer of their
@@ -1021,6 +1029,47 @@ pub(crate) fn paged_sweep(frame: u64) {
         let (ranges, asked) = paged.want_card(left);
         left -= asked.min(left);
         shadow.card_changed_runs(ranges.into_iter());
+    }
+}
+
+/// `DARNER_PAGE_COMPACT=1` (`DARNER_PAGE_BUFFERS=3`): once in `DARNER_PAGE_COMPACT_FRAMES` frames,
+/// the heap in the PC's memory to empty is chosen over every copy held page by page
+/// (`crate::pagebuf::choose_compaction`), and the windows written straight in that have tiles
+/// there are asked to move them (at most `DARNER_PAGE_COMPACT_TILES` a look) and put on the list of
+/// copies the next send looks at: the moves are made at their takes ([`card_dirty`],
+/// `crate::pagebuf::Paged::take_compact`).
+pub(crate) fn paged_compact(frame: u64) {
+    if frame == 0 || !crate::pagebuf::compact_on() || !crate::pagebuf::three() {
+        return;
+    }
+    let every = crate::pagebuf::compact_frames();
+    if every == 0 || !frame.is_multiple_of(every) {
+        return;
+    }
+    let copies: Vec<(Arc<Shadow>, Arc<crate::pagebuf::Paged>)> = PAGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(_, _, weak)| weak.upgrade())
+        .filter_map(|s| {
+            let paged = s.card.as_ref().and_then(|c| c.paged.clone())?;
+            Some((s, paged))
+        })
+        .collect();
+    let Some(from) = crate::pagebuf::choose_compaction(copies.iter().map(|(_, p)| &**p)) else {
+        return;
+    };
+    let mut left = crate::pagebuf::compact_tiles();
+    for (shadow, paged) in copies {
+        if left == 0 {
+            break;
+        }
+        let asked = paged.want_compact(from, left);
+        if asked > 0 {
+            left -= asked;
+            // (The list of copies the next send looks at, as `crate::hotpages` puts them there.)
+            shadow.hot_touch();
+        }
     }
 }
 
@@ -1513,6 +1562,12 @@ fn window_admission(size: u64) -> Result<(), crate::residency::Fallback> {
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// [`WINDOW_CARD_BYTES`] now, as a signed number: below zero only if a window
+/// came off it that was never added (for the log, `crate::sparse::line`).
+pub(crate) fn window_card_bytes() -> i64 {
+    WINDOW_CARD_BYTES.load(Ordering::Relaxed) as i64
+}
+
 /// Bytes alive of the card sides of ray-tracing arenas of title memory by address
 /// ([`by_address`]), held to their own most, not to [`window_card_most`]: they once were added to
 /// [`WINDOW_CARD_BYTES`] and took the windows' room.
@@ -1821,6 +1876,11 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// What `buffer_sides` counts for windows made tile by tile (`crate::sparse`):
+/// nothing is taken from it, and it is given back only when the CPU's side
+/// could not be made.
+static WINDOW_SPARSE_BYTES: AtomicU64 = AtomicU64::new(1 << 62);
+
 pub(crate) type DirtyRanges = Arc<Vec<(usize, usize)>>;
 
 /// Windows get their side in the card's own memory ([`window_room_for`])
@@ -1949,6 +2009,7 @@ fn card_late_windows() {
             paged: None,
             seen: None,
             onepass: Default::default(),
+            sparse: None,
         });
         for (to, from) in [
             (&shadow.used, &old.used),
@@ -2107,6 +2168,14 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, DirtyRanges)>, Vec<
                     // `DARNER_PAGE_BUFFERS=3`: tiles a refresh wrote straight in, mapped ahead of
                     // this send's list (with no bytes of theirs in it).
                     plan.direct = paged.take_pending();
+                    // `DARNER_PAGE_COMPACT=1`: tiles asked to leave the heap being emptied, copied
+                    // now and mapped ahead of this send's list (`crate::pagebuf::Paged::take_compact`).
+                    if crate::pagebuf::compact_on()
+                        && crate::host::Host::card_work_made()
+                        && let Some(host) = host()
+                    {
+                        paged.take_compact(&host.device, &mut plan);
+                    }
                     // `DARNER_PAGE_BUFFERS=4`: hot tiles' moves and sends.
                     if crate::pagebuf::four()
                         && let Some(host) = host()
@@ -7075,7 +7144,12 @@ impl Drop for Shadow {
             // Only a device-local side is charged to the windows' budget: a window whose
             // second side is system memory is in the placement ledger, and [`CARD_SYSTEM_BYTES`].
             // (One held page by page is in none of these counts: `Card::paged`.)
-            if card.paged.is_none() {
+            // (A window made tile by tile, `crate::sparse`, was never added to
+            // `WINDOW_CARD_BYTES`: `buffer_sides` counted it in `WINDOW_SPARSE_BYTES`.
+            // Taking it off here ran `WINDOW_CARD_BYTES` below zero some minutes into
+            // the city, and from then on every new window was refused the card
+            // (`window_admission`: `Fallback::Cap`) and placed in the PC's memory.)
+            if card.paged.is_none() && card.sparse.is_none() {
                 card_count(card.arena, card.system, window).fetch_sub(card.size, Ordering::Relaxed);
             }
             // As [`carded`] noted it: only a side in the card's own memory, and only one it saw.
@@ -7807,10 +7881,15 @@ pub(crate) fn let_go_idle() {
             idle_ms = idle_ms.min(shared_ms);
         }
         let card_ms = card_windows_idle_ms();
+        let vram_ms = host().and_then(|h| h.video_memory()).map(|m| crate::host::vram_idle_ms(Some(m)));
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                let on_card = s.card.is_some() || s.mapped;
+                let mut ms = if card_ms > 0 && on_card { idle_ms.min(card_ms) } else { idle_ms };
+                if on_card && let Some(vms) = vram_ms {
+                    ms = ms.min(vms);
+                }
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
@@ -7825,6 +7904,7 @@ pub(crate) fn let_go_idle() {
         crate::host::sweeper::held(crate::host::sweeper::Held::Windows, held);
         gone
     };
+    reclaim_loose_windows();
     card_late_windows();
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -7839,6 +7919,340 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+}
+
+/// Whether unmapped / stale-tabled `shadow::LOOSE` window slot reclamation runs
+/// (`DARNER_LOOSE_SLOT_RECLAIM=1`; off by default). Off since 2026-12-03 on an
+/// RTX 4080 (logs 030118 and 035022): its steps took the `MAPPING` read lock per
+/// loose window on the below-normal sweeper thread for 80-360 ms every 2-5 s, a
+/// second right after one had a frame over 50 ms in 59 % of cases (22 %
+/// otherwise), and it freed 782 MB in 18 minutes. With it off, frames over
+/// 100 ms halved (1.0 to 0.5 a minute).
+fn loose_slot_reclaim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_LOOSE_SLOT_RECLAIM").is_some_and(|v| v == "1"))
+}
+
+/// Reclaims `shadow::LOOSE` windows that normal [`let_go_idle`] cannot free:
+/// 1. Wholly unmapped loose windows (streamed-out title memory where every page
+///    of `[start, start + len)` is `MEM_FREE | MEM_RESERVE`), including unmaking
+///    stale title descriptor slots (both tabled and bindless) and dropping any
+///    stale `BufferSweep` references pinning them.
+/// 2. Mapped but genuinely idle loose windows (`Arc::strong_count == 1` outside
+///    this sweep, `long_ago(used, ms, IDLE_FRAMES)`) pinned solely by stale
+///    draw-table title slots (`seen_since` older than cutoff).
+///
+/// Lock order: never holds `LOOSE` while calling `crate::descriptor` or
+/// `crate::resource::record_frame_ring`; uses non-blocking
+/// `title_memory_reading_of_now` and `made.try_lock` / `buffer_sweep.try_lock`.
+fn reclaim_loose_windows() {
+    #[cfg(not(windows))]
+    {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        const IDLE_FRAMES: u64 = 4;
+        const UNMAPPED_LOOSE_IDLE_MS: u64 = 5_000;
+        if !loose_slot_reclaim_on() {
+            return;
+        }
+        static NEXT_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+        let now_ms = crate::host::now_ms();
+        let vram_ms = host().and_then(|h| h.video_memory()).map(|m| crate::host::vram_idle_ms(Some(m)));
+        let interval_ms = if vram_ms.is_some_and(|ms| ms <= 10_000) { 2_000 } else { 5_000 };
+        let next = NEXT_SWEEP_MS.load(Ordering::Relaxed);
+        if now_ms < next
+            || NEXT_SWEEP_MS
+                .compare_exchange(next, now_ms.saturating_add(interval_ms), Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let frame = crate::frame::current();
+        let cutoff = crate::resource::record_frame_ring(frame, now_ms, UNMAPPED_LOOSE_IDLE_MS);
+        reclaim_loose_windows_at(frame, vram_ms, UNMAPPED_LOOSE_IDLE_MS, IDLE_FRAMES, cutoff);
+    }
+}
+
+#[cfg(windows)]
+fn reclaim_loose_windows_at(
+    frame: u64,
+    vram_ms: Option<u64>,
+    unmapped_idle_ms: u64,
+    idle_frames: u64,
+    cutoff: Option<u64>,
+) -> (u64, u64) {
+    use windows::core::Interface;
+    let snapshot: Vec<((u64, u64), Arc<Shadow>)> = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return (0, 0);
+        }
+        map.iter()
+            .filter(|(_, s)| s.window && s.place.is_none())
+            .map(|(&key, s)| (key, s.clone()))
+            .collect()
+    };
+    if snapshot.is_empty() {
+        return (0, 0);
+    }
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let card_ms = card_windows_idle_ms();
+
+    let mut direct_unmapped: Vec<((u64, u64), Arc<Shadow>)> = Vec::new();
+    let mut slot_candidates: Vec<((u64, u64), Arc<Shadow>, bool, u64)> = Vec::new();
+    let mut raws: std::collections::HashMap<usize, (u64, u64)> = std::collections::HashMap::new();
+    let mut unmapped_keys: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+
+    // The sub-range of `s` that must be wholly unmapped before reclaiming it:
+    // when every ask on this loose window had a known size (`unsized_asks == 0`),
+    // only `[asked[0], asked[1])` was ever referenced by any view, so an
+    // unrelated live allocation sharing the same 6 MiB grid cell does not pin it.
+    let unmap_span = |s: &Shadow, start: u64, len: u64| -> (u64, u64) {
+        if s.unsized_asks.load(Ordering::Relaxed) == 0 {
+            let lo = s.asked[0].load(Ordering::Relaxed);
+            let hi = s.asked[1].load(Ordering::Relaxed);
+            if lo < hi && lo >= start && hi <= start.saturating_add(len) {
+                return (lo, hi - lo);
+            }
+        }
+        (start, len)
+    };
+
+    let now_moment = crate::host::moment();
+    for (key @ (start, len), s) in snapshot {
+        crate::host::sweeper::slice("reclaiming loose windows");
+        let (chk_start, chk_len) = unmap_span(&s, start, len);
+        let is_unmapped = usize::try_from(chk_start)
+            .ok()
+            .zip(usize::try_from(chk_len).ok())
+            .is_some_and(|(at, n)| {
+                crate::watch::title_memory_reading_of_now(at, n)
+                    .is_some_and(|reading| crate::texture::wholly_unmapped(at, n, &reading))
+            });
+        let on_card = s.card.is_some() || s.mapped;
+        let mut ms = if card_ms > 0 && on_card { idle_ms.min(card_ms) } else { idle_ms };
+        if on_card && let Some(vms) = vram_ms {
+            ms = ms.min(vms);
+        }
+        let buf_refs = crate::host::references(&s.buffer);
+        let stg_refs = s
+            .card
+            .as_ref()
+            .and_then(|c| c.staging.shared())
+            .map_or(1, crate::host::references);
+        if is_unmapped {
+            // Require either `used` OR continuous unmapped observation
+            // (`unmapped_since`) to have aged past `(unmapped_idle_ms, idle_frames)`
+            // so freshly-unmapped windows cannot have live descriptors nulled
+            // while an in-flight draw is still executing on the GPU, while
+            // `BufferSweep`-pinned unmapped windows (whose `used` is refreshed
+            // every frame by `heap_used`) still age out reliably.
+            let since = match s.unmapped_since.load(Ordering::Relaxed) {
+                0 => {
+                    let _ = s.unmapped_since.compare_exchange(
+                        0,
+                        now_moment,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                    now_moment
+                }
+                prev => prev,
+            };
+            let aged = crate::host::long_ago(s.used.load(Ordering::Relaxed), unmapped_idle_ms, idle_frames)
+                || crate::host::long_ago(since, unmapped_idle_ms, idle_frames);
+            if !aged {
+                continue;
+            }
+            if Arc::strong_count(&s) == 2 && buf_refs == 1 && stg_refs == 1 {
+                direct_unmapped.push((key, s));
+            } else {
+                raws.insert(s.buffer.as_raw() as usize, key);
+                if let Some(stg) = s.staging_raw() {
+                    raws.insert(stg, key);
+                }
+                unmapped_keys.insert(key);
+                slot_candidates.push((key, s, true, unmapped_idle_ms));
+            }
+        } else {
+            if s.unmapped_since.load(Ordering::Relaxed) != 0 {
+                s.unmapped_since.store(0, Ordering::Relaxed);
+            }
+            if Arc::strong_count(&s) == 2
+                && (buf_refs > 1 || stg_refs > 1)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, idle_frames)
+            {
+                raws.insert(s.buffer.as_raw() as usize, key);
+                if let Some(stg) = s.staging_raw() {
+                    raws.insert(stg, key);
+                }
+                slot_candidates.push((key, s, false, ms));
+            }
+        }
+    }
+
+    let mut reclaimed_unmapped = 0u64;
+    let mut reclaimed_mapped = 0u64;
+    let mut slots_reset = 0u64;
+    let mut freed_bytes = 0u64;
+    let mut retire_list: Vec<Arc<Shadow>> = Vec::new();
+
+    // 1. Direct unmapped loose windows (not pinned by any slot or BufferSweep).
+    for (key @ (start, len), s) in direct_unmapped {
+        crate::host::sweeper::slice("reclaiming unmapped loose windows");
+        let (chk_start, chk_len) = unmap_span(&s, start, len);
+        let Some((at, n)) = usize::try_from(chk_start).ok().zip(usize::try_from(chk_len).ok()) else {
+            continue;
+        };
+        let Some(reading) = crate::watch::title_memory_reading_of_now(at, n) else {
+            continue;
+        };
+        if !crate::texture::wholly_unmapped(at, n, &reading) {
+            continue;
+        }
+        let removed = {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let ok = map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &s))
+                && Arc::strong_count(&s) == 2
+                && crate::host::references(&s.buffer) == 1
+                && s.card
+                    .as_ref()
+                    .is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1));
+            if ok { map.remove(&key) } else { None }
+        };
+        drop(reading);
+        if let Some(shadow) = removed {
+            reclaimed_unmapped += 1;
+            freed_bytes += shadow.len;
+            retire_list.push(shadow);
+        }
+    }
+
+    // 2. Slot-pinned unmapped or mapped-idle loose windows.
+    if !slot_candidates.is_empty()
+        && let Some(cutoff) = cutoff
+    {
+        let (evictable, blocked) = crate::descriptor::evictable_loose_slots(&raws, &unmapped_keys, frame, cutoff);
+        for (key @ (start, len), s, is_unmapped, ms) in slot_candidates {
+            crate::host::sweeper::slice("evicting loose window slots");
+            if blocked.contains(&key) {
+                continue;
+            }
+            let evict_slots = evictable.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+            // For mapped windows, we only proceed if slots_showing confirmed
+            // every pinning slot was a stale draw-table slot (non-empty `evict_slots`).
+            // For unmapped windows, a window may have 0 descriptor slots yet still be
+            // pinned solely by `BufferSweep` (`Arc::strong_count > 2`).
+            if !is_unmapped && evict_slots.is_empty() {
+                continue;
+            }
+            let buf_raw = s.buffer.as_raw() as usize;
+            let stg_raw = s.staging_raw();
+            let mut win_raws = std::collections::HashSet::new();
+            if is_unmapped {
+                win_raws.insert(buf_raw);
+                if let Some(stg) = stg_raw {
+                    win_raws.insert(stg);
+                }
+            }
+            let ev = crate::descriptor::evict_loose_slots(
+                evict_slots,
+                buf_raw,
+                stg_raw,
+                is_unmapped.then_some((start, start.saturating_add(len))),
+                is_unmapped.then_some(&win_raws),
+            );
+            slots_reset += ev.slots_reset;
+            let wake_all = || {
+                if is_unmapped && ev.slots_reset > 0 {
+                    crate::descriptor::wake_unmapped_buffer_slots(evict_slots);
+                }
+                if !ev.dropped_sweep.is_empty() {
+                    crate::descriptor::wake_sweep_slots(&ev.dropped_sweep);
+                }
+            };
+            if ev.busy {
+                wake_all();
+                continue;
+            }
+            // Account for the COM references `evict_loose_slots` just passed to
+            // `host::retire_resource`, which stay alive in the retirement queue
+            // for `bury_lag` (16-64) submissions; any additional external ref
+            // (e.g., an in-flight command list's `g.kept`) still blocks removal.
+            let max_buf_refs = 1u32.saturating_add(ev.retired_buf);
+            let max_stg_refs = 1u32.saturating_add(ev.retired_stg);
+            let removed = if is_unmapped {
+                let (chk_start, chk_len) = unmap_span(&s, start, len);
+                let Some((at, n)) = usize::try_from(chk_start).ok().zip(usize::try_from(chk_len).ok()) else {
+                    wake_all();
+                    continue;
+                };
+                let Some(reading) = crate::watch::title_memory_reading_of_now(at, n) else {
+                    wake_all();
+                    continue;
+                };
+                let still_unmapped = crate::texture::wholly_unmapped(at, n, &reading);
+                let removed = if still_unmapped {
+                    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                    let ok = map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &s))
+                        && Arc::strong_count(&s) == 2
+                        && crate::host::references(&s.buffer) <= max_buf_refs
+                        && s.card.as_ref().is_none_or(|c| {
+                            c.staging
+                                .shared()
+                                .is_none_or(|b| crate::host::references(b) <= max_stg_refs)
+                        });
+                    if ok { map.remove(&key) } else { None }
+                } else {
+                    None
+                };
+                drop(reading);
+                if removed.is_none() {
+                    wake_all();
+                }
+                removed
+            } else {
+                let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                let ok = map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &s))
+                    && Arc::strong_count(&s) == 2
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, idle_frames)
+                    && crate::host::references(&s.buffer) <= max_buf_refs
+                    && s.card.as_ref().is_none_or(|c| {
+                        c.staging
+                            .shared()
+                            .is_none_or(|b| crate::host::references(b) <= max_stg_refs)
+                    });
+                if ok { map.remove(&key) } else { None }
+            };
+            if let Some(shadow) = removed {
+                if is_unmapped {
+                    reclaimed_unmapped += 1;
+                } else {
+                    reclaimed_mapped += 1;
+                }
+                freed_bytes += shadow.len;
+                retire_list.push(shadow);
+            }
+        }
+    }
+
+    if !retire_list.is_empty() {
+        tracing::info!(
+            unmapped = reclaimed_unmapped,
+            mapped_idle = reclaimed_mapped,
+            slots_reset,
+            freed_mb = freed_bytes >> 20,
+            "reclaimed loose-window host copies"
+        );
+        for shadow in retire_list {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
+    }
+    (reclaimed_unmapped, reclaimed_mapped)
 }
 
 /// Host copies alive and the bytes of title memory they copy (counters only:
@@ -8069,6 +8483,16 @@ impl Shadow {
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)
+    }
+
+    /// Raw COM pointer of the shared CPU staging `ID3D12Resource`, if any.
+    #[cfg(windows)]
+    pub(crate) fn staging_raw(&self) -> Option<usize> {
+        use windows::core::Interface;
+        self.card
+            .as_ref()
+            .and_then(|c| c.staging.shared())
+            .map(|b| b.as_raw() as usize)
     }
 
     /// The offset of a title address in the copy, if it lies in it.
@@ -8307,6 +8731,7 @@ impl Shadow {
             merging: Box::new(std::array::from_fn(|_| RwLock::default())),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
+            unmapped_since: AtomicU64::new(0),
             frames: Default::default(),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
@@ -8542,6 +8967,14 @@ impl Shadow {
             let len = len.min(self.left(address));
             list.defer_gpu_write(self, address as usize, len as usize);
             return;
+        }
+        // A window made tile by tile: the tiles shaders may write get memory
+        // before the next submission runs, and keep it (`crate::sparse`).
+        if let Some(tiles) = self.sparse()
+            && address >= self.start
+        {
+            let from = (address - self.start) as usize;
+            tiles.want(self, from, from.saturating_add(len.min(self.left(address)) as usize));
         }
         // `DARNER_UNIFIED_BACK`: the memory class of each piece decides.
         if unified_back().is_some() {
@@ -10768,6 +11201,12 @@ impl Shadow {
         self.changed(from, to);
     }
 
+    /// Of a window whose card side has no memory of its own
+    /// (`crate::sparse`): its tiles.
+    pub(crate) fn sparse(&self) -> Option<&crate::sparse::Tiles> {
+        self.card.as_ref()?.sparse.as_ref()
+    }
+
     /// Of a copy in the card's memory: where its CPU side is.
     pub(crate) fn card_data(&self) -> *const u8 {
         self.data
@@ -11245,6 +11684,7 @@ impl Shadow {
                 paged: None,
                 seen: None,
                 onepass: Default::default(),
+                sparse: None,
             });
         }
         let shadow = Arc::new(shadow);
@@ -11476,6 +11916,7 @@ mod land_tests {
             paged: None,
             seen: None,
             onepass: Default::default(),
+            sparse: None,
         });
         Some(shadow)
     }
@@ -12424,6 +12865,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
                 },
                 seen: crate::pagebuf::Seen::new(size),
                 onepass: Default::default(),
+                sparse: None,
             }
         });
         if card.is_none() { crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0)); }
@@ -12853,6 +13295,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         paged: None,
         seen: None,
         onepass: Default::default(),
+        sparse: None,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -12991,9 +13434,17 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         remember_placed(&shadow);
         return Some(shadow);
     }
-    let card_side: fn(u64) -> Option<CardSide> =
-        |len| if card_late() > 0 && !windows_own() && !crate::pagebuf::two() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES, true)?;
+    // On the card tile by tile (`crate::sparse`): a reserved buffer there
+    // without memory of its own, whatever the card holds now.
+    let tiled = crate::sparse::on() && cards() && host().is_some_and(|h| h.card_ready());
+    let card_side: fn(u64) -> Option<CardSide> = if tiled {
+        |len| host().and_then(|h| h.sparse_buffer(len)).map(|b| (b, true))
+    } else {
+        |len| if card_late() > 0 && !windows_own() && !crate::pagebuf::two() { None } else { window_card_for(len) }
+    };
+    let (buffer, data, cpu) =
+        buffer_sides(len, card_side, if tiled { &WINDOW_SPARSE_BYTES } else { &WINDOW_CARD_BYTES }, !tiled)?;
+    let tiled = tiled && cpu.is_some();
     let card = cpu.map(|(staging, on_card)| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -13022,6 +13473,7 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
             },
             seen: crate::pagebuf::Seen::new(len),
             onepass: Default::default(),
+            sparse: tiled.then(|| crate::sparse::Tiles::new(len)),
         }
     });
     // `DARNER_PAGE_BUFFERS=3`: a window written straight into its tiles keeps no mirror (it is
@@ -13042,8 +13494,10 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    // (A window made tile by tile, `crate::sparse`, is a reserved buffer, which has no heap of its
+    // own for `class_of` to read: it is on the card, not a fallback.)
     if let Some(admission) = admission
-        && shadow.card.as_ref().is_none_or(|c| c.paged.is_none())
+        && shadow.card.as_ref().is_none_or(|c| c.paged.is_none() && c.sparse.is_none())
         && crate::residency::class_of(&shadow.buffer) != crate::residency::HeapClass::DeviceLocal
     {
         shadow.fallback = (len, admission.err().unwrap_or(crate::residency::Fallback::AllocationFailed));
@@ -15146,6 +15600,133 @@ mod overlapping_tests {
         for_each_overlapping(u64::MAX - 1, 4096, |_| seen += 1);
         assert_eq!(seen, 0);
         assert!(peek_overlapping(u64::MAX - 1, 4096).is_empty());
+    }
+
+    #[cfg(windows)]
+    static LOOSE_RECLAIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    #[test]
+    fn unmapped_loose_window_is_reclaimed_when_title_memory_is_freed() {
+        let _guard = LOOSE_RECLAIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::memcalls::sys::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        if super::host().is_none() {
+            return;
+        }
+        // Allocate a dedicated 8 MiB region so the 6 MiB loose window around
+        // its middle cannot overlap any other allocation in this process.
+        let region_bytes = 8usize << 20;
+        // SAFETY: plain anonymous allocation owned by this test.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), region_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        };
+        assert!(!base.is_null(), "VirtualAlloc failed");
+        let addr = (base as u64) + (2 << 20);
+        let shadow = super::find(addr, 4096).expect("loose window created");
+        assert!(shadow.window, "expected a loose window");
+        let key = (shadow.start, shadow.len);
+        assert!(
+            super::LOOSE.read().unwrap_or_else(|e| e.into_inner()).contains_key(&key),
+            "window must be present in LOOSE"
+        );
+        // Drop our local Arc before freeing the title memory so only LOOSE holds it.
+        drop(shadow);
+        // SAFETY: releases the exact region allocated above.
+        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0, "VirtualFree failed");
+
+        let (unmapped, _) = super::reclaim_loose_windows_at(
+            crate::frame::current(),
+            None,
+            0,
+            0,
+            Some(crate::frame::current()),
+        );
+        assert!(unmapped >= 1, "expected at least 1 unmapped loose window reclaimed");
+        assert!(
+            !super::LOOSE.read().unwrap_or_else(|e| e.into_inner()).contains_key(&key),
+            "unmapped loose window must be removed from LOOSE"
+        );
+    }
+
+    /// Regression test for `bury_lag() > 0`: a loose window pinned BOTH by a
+    /// shader-visible `HostHeap` descriptor slot (`retire_resource` defers the
+    /// COM release) AND by `BufferSweep` must still be evicted and removed from
+    /// `LOOSE` once its title memory is unmapped and aged.
+    #[cfg(windows)]
+    #[test]
+    fn slot_pinned_unmapped_loose_window_is_reclaimed_with_bury_lag() {
+        let _guard = LOOSE_RECLAIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::core::Interface;
+        use crate::memcalls::sys::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        if super::host().is_none() {
+            return;
+        }
+        let Some(heap) = crate::descriptor::test_shader_heap(64) else {
+            return;
+        };
+        let host_heap = heap.host().expect("test host heap");
+        let region_bytes = 8usize << 20;
+        // SAFETY: plain anonymous allocation owned by this test.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), region_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+        };
+        assert!(!base.is_null(), "VirtualAlloc failed");
+        let addr = (base as u64) + (2 << 20);
+        let shadow = super::find(addr, 4096).expect("loose window created");
+        assert!(shadow.window);
+        let key = (shadow.start, shadow.len);
+        let raw = shadow.buffer.as_raw() as usize;
+
+        // Pin `shadow.buffer` in bindless slot 7 AND `Arc<Shadow>` in `BufferSweep`.
+        host_heap.pin_slot_for_test(7, shadow.buffer.clone());
+        host_heap
+            .buffer_sweep
+            .lock()
+            .unwrap()
+            .insert_for_test(7, shadow.clone(), addr, addr + 4096);
+        // Drop local Arc: LOOSE + BufferSweep hold 2 Arcs, slot 7 holds an extra COM ref.
+        drop(shadow);
+
+        // SAFETY: releases the exact region allocated above.
+        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0, "VirtualFree failed");
+
+        // Freshly unmapped with nonzero idle window (5s / 4 frames): must NOT
+        // evict on the first sweep (protects in-flight draws), only stamp `unmapped_since`.
+        let (reclaimed_early, _) = super::reclaim_loose_windows_at(
+            crate::frame::current(),
+            None,
+            5_000,
+            4,
+            Some(crate::frame::current()),
+        );
+        assert_eq!(reclaimed_early, 0, "freshly unmapped window must wait for idle grace");
+        assert!(super::LOOSE.read().unwrap_or_else(|e| e.into_inner()).contains_key(&key));
+
+        // Once aged (0ms / 0 frames in test), eviction must clear slot 7, drop
+        // BufferSweep's Arc, tolerate `retire_resource`'s deferred COM ref
+        // (`bury_lag() > 0`), and remove the window from LOOSE.
+        let (reclaimed, _) = super::reclaim_loose_windows_at(
+            crate::frame::current(),
+            None,
+            0,
+            0,
+            Some(crate::frame::current()),
+        );
+        assert!(reclaimed >= 1, "slot-pinned unmapped loose window must be reclaimed even with bury_lag");
+        assert!(
+            !super::LOOSE.read().unwrap_or_else(|e| e.into_inner()).contains_key(&key),
+            "window must be removed from LOOSE"
+        );
+        let set: std::collections::HashSet<usize> = [raw].into_iter().collect();
+        assert!(
+            host_heap.slots_showing(&set, crate::frame::current(), 0).is_empty(),
+            "pinning descriptor slot 7 must be cleared"
+        );
+        drop(heap);
     }
 }
 

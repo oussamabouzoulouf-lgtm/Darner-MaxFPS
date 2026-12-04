@@ -973,7 +973,7 @@ fn sane_triangle(t: [u32; 3], vertex_count: u32) -> [u32; 3] {
 /// bits only, so no compiler folds a NaN test away. Sources are read through
 /// a root view 16-byte aligned, `src_bias` bytes in.
 const SANITIZE_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
 
 cbuffer Params : register(b0) {
     uint count;     // triangles (clamp_ib) or vertices (copy_vb)
@@ -1774,7 +1774,7 @@ fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Remap {
 /// probing hash table. Missing/zero BLASes get `InstanceMask = 0` and VA = 0
 /// so hardware traversal cleanly skips them without page faulting.
 const REMAP_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0, flags=DATA_VOLATILE), SRV(t1, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE), UAV(u1, flags=DATA_VOLATILE), UAV(u2, flags=DATA_VOLATILE)"
 
 cbuffer Params : register(b0) {
     uint num_instances;

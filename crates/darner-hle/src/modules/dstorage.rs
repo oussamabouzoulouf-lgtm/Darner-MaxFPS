@@ -1525,7 +1525,9 @@ impl Lanes {
                         "dstorage: native bridge counters");
                 }
             }
-            tracing::debug!(
+            // At info (was debug, so never in a release log): whether the title's streaming keeps
+            // up is the first question when textures and roads sharpen late.
+            tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),

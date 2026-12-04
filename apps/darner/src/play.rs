@@ -119,14 +119,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_ASK_JOIN_COST", "1"),
     // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // Tiny card hashes share one buffer (196 MB → ~4 MB). Re-enabled for MaxFPS: no picture
-    // change, frees VRAM headroom on 12 GB cards (user log: DXGI local 10542/11150 MB).
-    ("DARNER_PACK_SMALL", "1"),
+    // ("DARNER_PACK_SMALL", "1"),
     // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
     // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
     // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
-    // Off by default: SUBMIT_SPLIT caused distant-tree flicker on a tester build (2026-12-02).
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_SUBMIT_SPLIT", "2"),
+    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_OFF_LINE", "1"),
     ("DARNER_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
@@ -136,8 +135,8 @@ const SETTINGS: &[(&str, &str)] = &[
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("DARNER_HELPER_PRIORITY", "1"),
     // The title's "highest" job threads held at normal, below the submitting thread and those
-    // helpers; time critical (audio) kept (Series S bench, RTX 5070 + Ryzen 5 7500X3D: frame time
-    // in the heavy part 44.7 -> 40.8 ms, p99 55.6 -> 50.5 ms, textures shown in time far more often)
+    // helpers; time critical (audio) kept: frame time in the heavy part of the Series S bench
+    // about 4 ms lower, p99 about 5 ms lower (#199)
     ("DARNER_TITLE_PRIORITY_MAX", "0"),
     // Shader writes into big write-combined copies stay on the card
     ("DARNER_WC_NO_BACK", "1"),
@@ -155,11 +154,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
     ("DARNER_PRELUDE_UPLOADS", "1"),
     ("DARNER_SHOW_NEW_LATER", "1"),
-    // Small textures at 4 KiB in the pool. One switch, RTX 2060, Series S:
-    // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
-    // The device losses that kept this off are where the switch is read.
-    // Off again (2026-11-28): with it on, trees flashed in and out in play.
-    ("DARNER_POOL_SMALL", "0"),
+    // Small textures at 4 KiB in blocks of their own with a discrete NVIDIA card: about
+    // 2.4 GB less on the card at the bench, twice as many textures kept while driving.
+    // Other cards keep 64 KiB steps until tested ("1" puts them on any card, "0" off).
+    ("DARNER_POOL_SMALL", "auto"),
     ("DARNER_TABLED_REREAD", "1"),
     ("DARNER_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records
@@ -935,21 +933,6 @@ fn fetched_streamline(dir: &Path) -> bool {
 /// where `get-dlss` puts them, or beside this program (a repository's
 /// `nvidia-sdk`, or the files themselves).
 fn streamline_dir(here: &Path) -> Option<PathBuf> {
-    let named = std::env::var_os("DARNER_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
-    // Stale user/system env often points at an old SDK path without sl.interposer.dll
-    // (logs: C:\dev\sdk\streamline-…); drop it so we can find a real install.
-    if let Some(dir) = named.as_ref()
-        && !has_streamline(dir)
-    {
-        eprintln!(
-            "DLSS: DARNER_STREAMLINE_DIR has no sl.interposer.dll ({}); ignoring it.",
-            dir.display()
-        );
-        // SAFETY: start path, before other threads read the environment.
-        unsafe {
-            std::env::remove_var("DARNER_STREAMLINE_DIR");
-        }
-    }
     let named = std::env::var_os("DARNER_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     // Ours only once a fetch finished there; a folder of one's own may hold less (DLSS alone).
     let ours = nvidia_home().ok().map(|d| d.join("Streamline").join("bin").join("x64")).filter(|d| fetched_streamline(d));
@@ -2490,11 +2473,6 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("DARNER_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
         }
     }
-    // In-game subtitles / speech: default French on this fork when the player left it unset.
-    if s.get("DARNER_GAME_LOCALE").is_none_or(|v| v.trim().is_empty()) {
-        s.insert("DARNER_GAME_LOCALE".to_owned(), "fr-FR".to_owned());
-        println!("Game language: fr-FR (in-game subtitles / speech). Change in F1 > Display.");
-    }
     // FSR 3 / PC FSR 4: AMD's files, asked for only where they would be used.
     if s.contains_key("DARNER_FSR_FRAMEGEN") || uses_pc_fsr {
         if fidelityfx_dir(&here, uses_pc_fsr).is_none() {
@@ -2695,514 +2673,13 @@ pub(crate) fn apply_defaults() {
     use clap::Parser;
     let Ok(home) = home() else { return };
     let menu = parse_menu(&std::fs::read_to_string(home.join("darner-settings.txt")).unwrap_or_default());
-    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let streamline = streamline_dir(&here);
-    let (s, _) = settings(&Plain::parse_from(["play"]).play, &menu, streamline.as_deref());
+    let (s, _) = settings(&Plain::parse_from(["play"]).play, &menu, None);
     // SAFETY: before anything else is set up: no other thread of ours runs yet.
     unsafe {
         for (k, v) in s.iter().filter(|(k, _)| std::env::var_os(k).is_none()) {
             std::env::set_var(k, v);
         }
     }
-}
-
-/// Where F1 reads and writes `darner-settings.txt` for `run --execute`: the same path the
-/// menu's `DARNER_MENU_FILE` uses. Prefer an already-set `DARNER_MENU_FILE`, else
-/// `$DARNER_HOME/darner-settings.txt` (or `%LOCALAPPDATA%\darner\…`).
-#[cfg(windows)]
-fn execute_menu_file(home_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(named) = std::env::var_os("DARNER_MENU_FILE").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(named));
-    }
-    home_dir.map(|h| h.join("darner-settings.txt"))
-}
-
-/// Picture / F1 rows and the engine switches they drive: the player's file wins over a
-/// launcher that already exported `DARNER_MENU_RES=…` (or left a stale `DARNER_RENDER_1080P`).
-#[cfg(windows)]
-fn picture_switch(name: &str) -> bool {
-    name.starts_with("DARNER_MENU_")
-        || matches!(
-            name,
-            "DARNER_NATIVE_1440P"
-                | "DARNER_RENDER_1080P"
-                | "DARNER_NATIVE_SIZE"
-                | "DARNER_DLSS"
-                | "DARNER_DLSS_MODE"
-                | "DARNER_REFLEX"
-                | "DARNER_FRAME_INTERVAL_US"
-                | "DARNER_BVH_BUILDER"
-                | "DARNER_HW_RT"
-                | "DARNER_FRAMEGEN"
-                | "DARNER_FRAMEGEN_X"
-                | "DARNER_FSR_FRAMEGEN"
-                | "DARNER_PC_FSR"
-                | "DARNER_TEXTURE_QUALITY"
-                | "DARNER_AMBIENT"
-                | "DARNER_AMBIENT_SPECULAR"
-                | "DARNER_AMBIENT_AIR"
-                | "DARNER_GAME_LOCALE"
-                | "DARNER_WINDOW_MAX"
-                | "DARNER_RELAY"
-                | "DARNER_PACK_SMALL"
-        )
-}
-
-/// Custom GTA launchers start with `darner run … --execute` (not `darner play`), so they
-/// never got the measured performance switches, F1's saved `DARNER_MENU_*` rows (presets,
-/// resolution, DLSS…), DLSS when Streamline is present, or a play log. Apply those here.
-/// Returns whether this start should run as Series S (from the saved F1 console row, else
-/// the CLI `--console`). Call before [`darner_core::logging::init`].
-#[cfg(windows)]
-pub(crate) fn apply_execute_env(cli_series_s: bool) -> bool {
-    use clap::Parser;
-    #[derive(clap::Parser)]
-    struct Plain {
-        #[command(flatten)]
-        play: Play,
-    }
-    let mut plain = Plain::parse_from(["play"]);
-    plain.play.series_s = cli_series_s;
-
-    let home_dir = home().ok();
-    let menu_file = execute_menu_file(home_dir.as_deref());
-    // When F1 was left on NOT Set (common with custom launchers), seed a ~30 fps profile
-    // without frame generation: Series X, 1080→1440, DLSS Quality, RT off. Same look class
-    // as upstream's measured ~27–30 fps path on RTX 40/50 12 GB cards.
-    if let Some(path) = menu_file.as_ref() {
-        seed_thirty_fps_profile(path);
-    }
-    let menu = menu_file
-        .as_ref()
-        .map(|p| parse_menu(&std::fs::read_to_string(p).unwrap_or_default()))
-        .unwrap_or_default();
-    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let streamline = streamline_dir(&here);
-    if streamline.is_none() {
-        eprintln!("DLSS missing: without NVIDIA Streamline this PC stays near 15 fps at Series X.");
-        eprintln!("Run:  .\\Get-NVIDIA-DLSS.cmd   (or: victory.exe get-dlss)  then relaunch.");
-    }
-    // Same mapping as `darner play`: presets / console / DLSS in the file become real switches,
-    // and F1 can read the `DARNER_MENU_*` lines from the environment after a Save And Restart.
-    let (s, series_s) = settings(&plain.play, &menu, streamline.as_deref());
-
-    // SAFETY: first thing on the run path: no other thread of ours runs yet.
-    unsafe {
-        // F1 picture rows from the file always win (launchers often pin RES/CONSOLE in the env).
-        for (k, v) in &menu {
-            if v.is_empty() {
-                continue;
-            }
-            if k == "DARNER_STREAMLINE_DIR" && !has_streamline(Path::new(v)) {
-                continue;
-            }
-            if k.starts_with("DARNER_MENU_") {
-                std::env::set_var(k, v);
-            } else if k.starts_with("DARNER_") && std::env::var_os(k).is_none() {
-                std::env::set_var(k, v);
-            }
-        }
-        // Drop scene-size / DLSS leftovers the saved console no longer asks for, then apply.
-        for k in [
-            "DARNER_NATIVE_1440P",
-            "DARNER_RENDER_1080P",
-            "DARNER_NATIVE_SIZE",
-            "DARNER_DLSS",
-            "DARNER_DLSS_MODE",
-            "DARNER_BVH_BUILDER",
-            "DARNER_HW_RT",
-            "DARNER_FRAMEGEN",
-            "DARNER_FRAMEGEN_X",
-            "DARNER_FSR_FRAMEGEN",
-            "DARNER_PC_FSR",
-        ] {
-            if !s.contains_key(k) {
-                std::env::remove_var(k);
-            }
-        }
-        for (k, v) in &s {
-            if k == NO_DLSS_NOTE {
-                continue;
-            }
-            if k == "DARNER_STREAMLINE_DIR" && !has_streamline(Path::new(v)) {
-                continue;
-            }
-            if picture_switch(k) || std::env::var_os(k).is_none() {
-                std::env::set_var(k, v);
-            }
-        }
-        for (k, v) in SETTINGS {
-            if std::env::var_os(k).is_none() {
-                std::env::set_var(k, *v);
-            }
-        }
-        if let Some(dir) = streamline.as_ref() {
-            std::env::set_var("DARNER_STREAMLINE_DIR", dir);
-        }
-        // One file for seed / load / F1 save — never a split between HOME and MENU_FILE.
-        if let Some(path) = menu_file.as_ref() {
-            std::env::set_var("DARNER_MENU_FILE", path);
-        }
-        // Game progress (XGameSave) lives under data/, never the shader cache. Pin it next
-        // to HOME so Play-Darner's cache-pareto folder cannot steal or orphan saves.
-        if std::env::var_os("DARNER_DATA_DIR").is_none()
-            && let Some(home_dir) = home_dir.as_ref()
-        {
-            let data = home_dir.join("data");
-            let _ = std::fs::create_dir_all(&data);
-            let _ = std::fs::create_dir_all(data.join("saves"));
-            std::env::set_var("DARNER_DATA_DIR", &data);
-            eprintln!("Saves: {}", data.join("saves").display());
-        }
-    }
-    if let Some(path) = menu_file.as_ref() {
-        scrub_stale_streamline_setting(path);
-    }
-    ensure_execute_log(series_s, home_dir.as_deref(), &here);
-    // Mouse look (360°): custom launchers never flip F1's MOUSE AND KEYBOARD row.
-    // Without MNK the title sees pad-only look; without warp/capture the cursor hits
-    // the window edge and turning stops. Player / settings-file values stay as set.
-    ensure_mnk_for_execute();
-    // In-game speech / menus / subtitles: default French for this fork when unset.
-    ensure_game_locale_for_execute(menu_file.as_deref());
-    // FPS path for custom launchers (measured on the player's 2ed6f255 log: ~15 fps median,
-    // GPU ~64% busy, 4K present, DLSS off, RELAY=1 pinned by the launcher).
-    ensure_fps_path_for_execute(&menu, streamline.is_some());
-    // Keep a chunk of the working set in RAM on PCs that have room, so Windows does
-    // not page the title out during cutscene streaming (half-speed freezes). No
-    // visual change. Skipped when DARNER_RAM_TRIM is on or the player already set it.
-    suggest_keep_ram();
-    keep_ram();
-    if series_s != cli_series_s {
-        eprintln!(
-            "Console: {} (from F1 save; CLI was --console {})",
-            if series_s { "series-s" } else { "series-x" },
-            if cli_series_s { "series-s" } else { "series-x" }
-        );
-    }
-    series_s
-}
-
-/// Quality-safe FPS defaults for `run --execute` after the player's log (median ~15 fps,
-/// VRAM nearly full, present 3840×2160, RELAY stuck at 1, Streamline missing).
-#[cfg(windows)]
-fn ensure_fps_path_for_execute(menu: &[(String, String)], has_dlss: bool) {
-    let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    // SAFETY: start path, before other threads.
-    unsafe {
-        // Custom GTA launchers often pin DARNER_RELAY=1; stage 2 is the measured default.
-        // Respect an explicit F1 / settings-file choice of 0 or 1.
-        match saved("DARNER_RELAY") {
-            Some("0") | Some("1") => {}
-            _ => {
-                let cur = std::env::var("DARNER_RELAY").unwrap_or_default();
-                if cur.is_empty() || cur == "1" {
-                    std::env::set_var("DARNER_RELAY", "2");
-                    eprintln!("FPS: DARNER_RELAY=2 (launcher had 1; F1 Relay still overrides if saved)");
-                }
-            }
-        }
-        // 4K monitors: present a 1440p window instead of a 3840×2160 swap chain.
-        // Scene size still comes from RESOLUTION / DLSS; this only caps the OS window.
-        if std::env::var_os("DARNER_WINDOW_MAX").is_none() && saved("DARNER_WINDOW_MAX").is_none() {
-            std::env::set_var("DARNER_WINDOW_MAX", "2560x1440");
-            eprintln!("FPS: DARNER_WINDOW_MAX=2560x1440 (4K desktop present was burning GPU)");
-        }
-        // Without DLSS, Series X defaults to a heavy scene: force 1080→1440 render.
-        if !has_dlss {
-            let has_res = std::env::var_os("DARNER_RENDER_1080P").is_some()
-                || std::env::var_os("DARNER_NATIVE_1440P").is_some();
-            if !has_res {
-                std::env::set_var("DARNER_RENDER_1080P", "1");
-                std::env::set_var("DARNER_NATIVE_1440P", "1");
-                eprintln!("FPS: no DLSS yet — forcing 1080→1440 scene (run Get-NVIDIA-DLSS.cmd)");
-            }
-        }
-        // With DLSS found: make sure upscaling is actually on (seed / settings may have been
-        // applied while Streamline was still missing).
-        if has_dlss && std::env::var_os("DARNER_DLSS").is_none() {
-            std::env::set_var("DARNER_DLSS", "1");
-            if std::env::var_os("DARNER_DLSS_MODE").is_none() {
-                std::env::set_var("DARNER_DLSS_MODE", "quality");
-            }
-            eprintln!("FPS: DLSS Quality enabled (was missing while Streamline path was broken)");
-        }
-    }
-}
-
-/// Removes a saved `DARNER_STREAMLINE_DIR=…` line that no longer contains `sl.interposer.dll`.
-#[cfg(windows)]
-fn scrub_stale_streamline_setting(path: &Path) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
-    let mut changed = false;
-    let mut out = String::with_capacity(text.len());
-    for line in text.lines() {
-        if let Some(v) = line.trim_start().strip_prefix("DARNER_STREAMLINE_DIR=")
-            && !v.trim().is_empty()
-            && !has_streamline(Path::new(v.trim()))
-        {
-            changed = true;
-            continue;
-        }
-        out.push_str(line);
-        out.push_str("\r\n");
-    }
-    if changed {
-        let _ = write_whole(path, &out);
-        eprintln!("DLSS: removed stale DARNER_STREAMLINE_DIR from darner-settings.txt");
-    }
-}
-
-/// Hands the title `fr-FR` unless the player already set `DARNER_GAME_LOCALE` (F1 >
-/// Display > Game language). That is what drives in-game subtitles and speech, not
-/// Darner's own F1 UI language.
-#[cfg(windows)]
-fn ensure_game_locale_for_execute(menu_file: Option<&Path>) {
-    const KEY: &str = "DARNER_GAME_LOCALE";
-    const FR: &str = "fr-FR";
-    if std::env::var_os(KEY).is_some_and(|v| !v.is_empty()) {
-        return;
-    }
-    // SAFETY: start path before other threads.
-    unsafe {
-        std::env::set_var(KEY, FR);
-    }
-    eprintln!("Game language: {FR} (in-game subtitles / speech). Change in F1 > Display.");
-    let Some(settings) = menu_file else { return };
-    let text = std::fs::read_to_string(settings).unwrap_or_default();
-    let has_value = text.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix(&format!("{KEY}="))
-            .is_some_and(|v| !v.trim().is_empty())
-    });
-    if has_value {
-        return;
-    }
-    let mut out = text;
-    if !out.is_empty() && !out.ends_with(['\n', '\r']) {
-        out.push_str("\r\n");
-    }
-    out.push_str(&format!("{KEY}={FR}\r\n"));
-    let _ = write_whole(settings, &out);
-}
-
-/// Always opens a play log for `run --execute` (custom launchers hide the console, so
-/// players often never see the `Log:` line). Tries home\logs, then beside the exe, then
-/// LocalLow. Also writes `LAST-LOG.txt` in those folders with the absolute path.
-#[cfg(windows)]
-fn ensure_execute_log(series_s: bool, home_dir: Option<&Path>, here: &Path) {
-    if std::env::var_os("DARNER_LOG_FILE").is_some_and(|v| !v.is_empty()) {
-        return;
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(home) = home_dir {
-        candidates.push(home.join("logs"));
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        let base = PathBuf::from(local);
-        candidates.push(base.join("darner").join("logs"));
-        // Older launchers used capital Darner for the cache folder.
-        candidates.push(base.join("Darner").join("logs"));
-    }
-    if let Some(low) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(low).join("AppData").join("LocalLow").join("darner").join("logs"));
-    }
-    candidates.push(here.join("logs"));
-    candidates.push(here.join("darner-logs"));
-
-    let header = format!(
-        "# run --execute console={} build={}\n# Log folder created for custom launcher runs\n",
-        if series_s { "series-s" } else { "series-x" },
-        darner_hle::start_notice::BUILD
-    );
-    for dir in candidates {
-        let Ok(log) = log_file(&dir) else { continue };
-        if std::fs::write(&log, &header).is_err() {
-            continue;
-        }
-        let abs = std::path::absolute(&log).unwrap_or_else(|_| log.clone());
-        let pointer = format!("{}\r\n", abs.display());
-        let _ = std::fs::write(dir.join("LAST-LOG.txt"), &pointer);
-        if let Some(home) = home_dir {
-            let _ = std::fs::create_dir_all(home);
-            let _ = std::fs::write(home.join("LAST-LOG.txt"), &pointer);
-        }
-        let _ = std::fs::write(here.join("LAST-LOG.txt"), &pointer);
-        eprintln!("Log: {}", abs.display());
-        eprintln!("Log folder: {}", dir.display());
-        // SAFETY: start path, before other threads.
-        unsafe {
-            std::env::set_var("DARNER_LOG_FILE", &abs);
-        }
-        return;
-    }
-    eprintln!("Log: could not create a play log file (check write access under %%LOCALAPPDATA%%\\darner)");
-}
-
-/// Seeds the F1 settings file with a no-framegen ~30 fps picture profile when the player
-/// has never set Presets / Resolution / DLSS (all NOT Set in F1). Does not overwrite
-/// choices they already saved. `path` is the same file F1 writes (`DARNER_MENU_FILE`).
-#[cfg(windows)]
-fn seed_thirty_fps_profile(path: &Path) {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let menu = parse_menu(&text);
-    let has = |key: &str| menu.iter().any(|(k, v)| k == key && !v.is_empty());
-    // Only when the picture rows are still unset — that is the 15 fps “naked” launcher case.
-    if has(PRESET) || has("DARNER_MENU_DLSS") || has("DARNER_MENU_RES") || has("DARNER_MENU_CONSOLE") {
-        return;
-    }
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let mut out = text;
-    if !out.is_empty() && !out.ends_with(['\n', '\r']) {
-        out.push_str("\r\n");
-    }
-    // high: Series X, 1080→1440, DLSS Quality, RT off — good look, aims ~30 fps without FG
-    // on RTX 5070 12 GB class cards (upstream README: ~27–30 on 4070 SUPER at this class).
-    out.push_str(
-        "DARNER_MENU_PRESET=high\r\n\
-         DARNER_MENU_CONSOLE=series-x\r\n\
-         DARNER_MENU_RES=1080to1440\r\n\
-         DARNER_MENU_S_RES=720\r\n\
-         DARNER_MENU_DLSS=quality\r\n\
-         DARNER_MENU_RT=off\r\n\
-         DARNER_MENU_FRAMEGEN=0\r\n\
-         DARNER_MENU_FPS=1000\r\n\
-         DARNER_FPS_LINE=1\r\n\
-         DARNER_TEXTURE_QUALITY=medium\r\n\
-         DARNER_RELAY=2\r\n\
-         DARNER_WINDOW_MAX=2560x1440\r\n\
-         DARNER_PACK_SMALL=1\r\n\
-         DARNER_AMBIENT=0.8\r\n\
-         DARNER_AMBIENT_SPECULAR=1\r\n\
-         DARNER_AMBIENT_AIR=1\r\n",
-    );
-    if write_whole(path, &out).is_ok() {
-        eprintln!("Picture: seeded HIGH preset (Series X, 1080→1440, DLSS Quality, no frame gen) for ~30 fps.");
-        eprintln!("Change it in F1 if you want; your next Save keeps your choice.");
-    }
-}
-
-/// Turns on mouse+keyboard look for `run --execute` when the player has not chosen yet.
-#[cfg(windows)]
-fn ensure_mnk_for_execute() {
-    // SAFETY: still on the start path before other threads.
-    unsafe {
-        if std::env::var_os("DARNER_MNK").is_none() {
-            std::env::set_var("DARNER_MNK", "1");
-        }
-        if std::env::var_os("DARNER_MOUSE_CAPTURE").is_none() {
-            std::env::set_var("DARNER_MOUSE_CAPTURE", "1");
-        }
-        // Held look without warp stops at the window edge (play-nvidia.ps1 says the same).
-        if std::env::var_os("DARNER_MOUSE_WARP").is_none() {
-            std::env::set_var("DARNER_MOUSE_WARP", "1");
-        }
-    }
-    if std::env::var_os("DARNER_MNK").is_none_or(|v| v != "1") {
-        return;
-    }
-    let Ok(home_dir) = home() else { return };
-    if std::env::var_os("DARNER_MNK_BINDINGS").is_none() {
-        let file = home_dir.join("bindings.ini");
-        let _ = default_bindings(&file);
-        if file.is_file() {
-            eprintln!("mouse/keyboard on: keys and sensitivity in {}", file.display());
-            eprintln!("mouse look: click the game window once to capture the cursor, then move to turn");
-            // SAFETY: as above.
-            unsafe {
-                std::env::set_var("DARNER_MNK_BINDINGS", &file);
-            }
-        }
-    }
-    // Persist so F1 shows MOUSE AND KEYBOARD as on for the next save.
-    let settings = home_dir.join("darner-settings.txt");
-    if let Ok(text) = std::fs::read_to_string(&settings) {
-        let has_mnk = text.lines().any(|l| {
-            l.trim_start().starts_with("DARNER_MNK=")
-                || l.trim_start().starts_with("DARNER_MOUSE_CAPTURE=")
-                || l.trim_start().starts_with("DARNER_MOUSE_WARP=")
-        });
-        if !has_mnk {
-            let mut out = text;
-            if !out.is_empty() && !out.ends_with(['\n', '\r']) {
-                out.push_str("\r\n");
-            }
-            out.push_str("DARNER_MNK=1\r\nDARNER_MOUSE_CAPTURE=1\r\nDARNER_MOUSE_WARP=1\r\n");
-            let _ = write_whole(&settings, &out);
-        }
-    } else if !settings.is_file() {
-        let _ = write_whole(
-            &settings,
-            "DARNER_MNK=1\r\nDARNER_MOUSE_CAPTURE=1\r\nDARNER_MOUSE_WARP=1\r\n",
-        );
-    }
-}
-
-/// Picks a conservative `DARNER_KEEP_RAM_GB` from the PC's RAM when unset: enough to
-/// stop cutscene paging freezes, small enough that Windows usually accepts it.
-#[cfg(windows)]
-fn suggest_keep_ram() {
-    if std::env::var_os("DARNER_KEEP_RAM_GB").is_some() {
-        return;
-    }
-    if std::env::var("DARNER_RAM_TRIM").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "whole" | "soft")) {
-        return;
-    }
-    let Some(pc) = pc_ram_gb() else { return };
-    // Leave headroom for Windows and the GPU driver; these floors are from the
-    // keep_ram note (32 GB PCs paging the title from 15 GB down to 2 GB).
-    // Player log (2026-12-04): free physical fell to ~1.5 GB and pipeline compiles were
-    // deferred (memory guard) during play — cutscene freezes. Hold more of the working set.
-    let keep = match pc {
-        32.. => 16u64,
-        24.. => 10,
-        16.. => 6,
-        _ => return,
-    };
-    // SAFETY: start path, before other threads.
-    unsafe {
-        std::env::set_var("DARNER_KEEP_RAM_GB", keep.to_string());
-    }
-    eprintln!("Memory: keeping at least {keep} GB in RAM on this {pc} GB PC (cutscene anti-page; set DARNER_KEEP_RAM_GB=0 to skip)");
-}
-
-/// First-start / empty-cache shader preload for `darner run … --execute` (custom launchers).
-/// Same window and `--all` warm as `darner play`. Call after logging is set up.
-#[cfg(windows)]
-pub(crate) fn run_preload_if_needed(exe: &Path) {
-    let force = std::env::var_os("DARNER_PRELOAD").is_some_and(|v| v == "1");
-    let skip = std::env::var("DARNER_FIRST_START_PRELOAD").as_deref() == Ok("0") || relaunched();
-    let named_cache = darner_core::folders::cache_named();
-    let Ok(home_dir) = home() else {
-        if force {
-            clear_stale_shaders(named_cache);
-            preload(exe, None);
-        }
-        return;
-    };
-    let program = std::env::current_exe().ok();
-    let warmup = if skip || named_cache {
-        None
-    } else {
-        program.as_ref().and_then(|p| warmup_mark(&home_dir, p))
-    };
-    let mark = (!skip).then(|| program.as_ref().and_then(|p| mark_path(&home_dir, p))).flatten();
-    let empty = darner_core::Config::load().ok().is_some_and(|cfg| needs_pipelines(&cfg.cache_dir.join("pipelines")));
-    clear_stale_shaders(named_cache);
-    if !(force || warmup.is_some() || (empty && mark.is_some())) {
-        return;
-    }
-    if warmup.is_some() {
-        println!("{}", tr("play.preload.incomplete"));
-        println!("{}", tr("play.preload.skip_hint"));
-    } else if empty {
-        println!("{}", tr("play.preload.cache_empty"));
-        println!("{}", tr("play.preload.duration"));
-    }
-    let _ = one_at_a_time();
-    preload(exe, warmup.as_deref().or(mark.as_deref()));
 }
 
 /// A PowerShell word holding `text` as it is.

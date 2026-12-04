@@ -2736,6 +2736,187 @@ pub(crate) fn evict_dead_rt_slots(
     (n, busy)
 }
 
+/// For `crate::shadow::reclaim_loose_windows`: of the candidate loose windows in
+/// `raws` (raw `ID3D12Resource` pointer of `buffer` or shared CPU staging ->
+/// window key `(start, len)`), returns the title slots pinning each window that
+/// are safe to evict.
+///
+/// - Any window referenced by a dynamic slot (`i >= host.count`) or by a slot
+///   shown by a draw table since `cutoff` (`seen_since`) is excluded.
+/// - Windows in `allow_indexed` (wholly unmapped loose windows) may evict both
+///   stale draw-table slots and bindless (`indexed`) title slots.
+/// - Mapped idle windows (not in `allow_indexed`) may evict ONLY stale
+///   draw-table title slots (any bindless slot blocks eviction).
+#[cfg(windows)]
+pub(crate) fn evictable_loose_slots(
+    raws: &std::collections::HashMap<usize, (u64, u64)>,
+    allow_indexed: &std::collections::HashSet<(u64, u64)>,
+    frame: u64,
+    cutoff: u64,
+) -> (std::collections::HashMap<(u64, u64), Vec<(usize, u32, usize)>>, std::collections::HashSet<(u64, u64)>) {
+    if raws.is_empty() {
+        return (std::collections::HashMap::new(), std::collections::HashSet::new());
+    }
+    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+    let mut by_window: std::collections::HashMap<(u64, u64), Vec<(usize, u32, usize)>> =
+        std::collections::HashMap::new();
+    let mut blocked: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: a registered heap, live while the lock is held.
+            let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+                continue;
+            };
+            for (index, raw, _key, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
+                let Some(&win) = raws.get(&raw) else {
+                    continue;
+                };
+                if lately {
+                    blocked.insert(win);
+                    continue;
+                }
+                if ok || (indexed && allow_indexed.contains(&win)) {
+                    by_window.entry(win).or_default().push((at, index, raw));
+                } else {
+                    blocked.insert(win);
+                }
+            }
+        }
+    }
+    by_window.retain(|win, _| !blocked.contains(win));
+    (by_window, blocked)
+}
+
+/// Result of [`evict_loose_slots`], tracking COM references handed to
+/// `host::retire_resource` (which stay alive for `bury_lag` submissions) and
+/// any `BufferSweep` slots removed across heaps so an aborted reclaim can
+/// immediately re-queue live bindless slots.
+#[cfg(windows)]
+pub(crate) struct LooseEviction {
+    pub(crate) slots_reset: u64,
+    pub(crate) retired_buf: u32,
+    pub(crate) retired_stg: u32,
+    pub(crate) dropped_sweep: Vec<(usize, u32)>,
+    pub(crate) busy: bool,
+}
+
+/// Resets title descriptor slots pinning a loose window (`slots`: `(heap, index, raw)`).
+/// When `unmapped_span` is `Some((start, end))`, also drops the slots from
+/// `buffers`/`buffer_sweep` and purges any remaining `BufferSweep` entries
+/// referencing `drop_sweep_raws` across all shader-visible view heaps.
+#[cfg(windows)]
+pub(crate) fn evict_loose_slots(
+    slots: &[(usize, u32, usize)],
+    buf_raw: usize,
+    stg_raw: Option<usize>,
+    unmapped_span: Option<(u64, u64)>,
+    drop_sweep_raws: Option<&std::collections::HashSet<usize>>,
+) -> LooseEviction {
+    let mut out = LooseEviction {
+        slots_reset: 0,
+        retired_buf: 0,
+        retired_stg: 0,
+        dropped_sweep: Vec::new(),
+        busy: false,
+    };
+    for &(at, index, expected_raw) in slots {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        match host.loose_slot_evicted(index, expected_raw, unmapped_span) {
+            Some(true) => {
+                out.slots_reset += 1;
+                if expected_raw == buf_raw {
+                    out.retired_buf = out.retired_buf.saturating_add(1);
+                } else if stg_raw == Some(expected_raw) {
+                    out.retired_stg = out.retired_stg.saturating_add(1);
+                }
+            }
+            Some(false) => {}
+            None => out.busy = true,
+        }
+    }
+    if let Some(raws) = drop_sweep_raws.filter(|r| !r.is_empty()) {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: a registered heap, live while the lock is held.
+            let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+                continue;
+            };
+            for slot in host.drop_sweep_shadows(raws) {
+                out.dropped_sweep.push((at, slot));
+            }
+        }
+    }
+    out
+}
+
+/// Wakes evicted unmapped bindless buffer slots if their loose window could not
+/// be detached (e.g., concurrent remap race).
+#[cfg(windows)]
+pub(crate) fn wake_unmapped_buffer_slots(slots: &[(usize, u32, usize)]) {
+    for &(at, index, _) in slots {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            host.wake_unmapped_buffer_slot(index);
+        }
+    }
+}
+
+/// Re-queues any still-active bindless buffer slots whose `BufferSweep` entries
+/// were dropped before an aborted loose-window reclaim.
+#[cfg(windows)]
+pub(crate) fn wake_sweep_slots(slots: &[(usize, u32)]) {
+    for &(at, index) in slots {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            host.wake_sweep_slot(index);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_shader_heap(count: u32) -> Option<Box<Heap>> {
+    let host_heap = host::HostHeap::new(false, count)?;
+    let host_cell = std::sync::OnceLock::new();
+    let _ = host_cell.set(Some(host_heap));
+    let start = 0x7f00_0000_0000u64;
+    let h = Box::new(Heap {
+        object: Object::new(&FUNCTIONS),
+        desc: HeapDesc {
+            kind: 0,
+            count,
+            flags: SHADER_VISIBLE,
+            nodes: 0,
+        },
+        start,
+        memory: None,
+        host: host_cell,
+        pending: Default::default(),
+        written: None,
+    });
+    SHADER_HEAPS.write().unwrap().push((
+        start,
+        start + u64::from(count) * 32,
+        &*h as *const Heap as usize,
+    ));
+    Some(h)
+}
+
 /// Slot `index` of heap `at`, picked by index and put back to null by slot
 /// eviction, was read by a shader since (`crate::sampled`): queued again
 /// ([`HostHeap::texture_slot_sampled_again`]) if the heap is still there.

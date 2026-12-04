@@ -119,7 +119,10 @@ pub(crate) fn take_into(first: &HostList, skipped: bool) {
     STATS[2].fetch_add(taken.items.len() as u64, Ordering::Relaxed);
     STATS[3].fetch_add(steps.len() as u64, Ordering::Relaxed);
     STATS[4].fetch_add(bytes, Ordering::Relaxed);
-    first.deferred().copies.splice(0..0, steps);
+    let mut deferred = first.deferred();
+    deferred.copies.splice(0..0, steps);
+    let len = deferred.copies.len();
+    deferred.forget_merges(len);
 }
 
 /// The five-second line (when on).

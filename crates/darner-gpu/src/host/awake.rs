@@ -26,7 +26,7 @@ use windows::core::Interface;
 
 /// About 2 ms at full clocks: 500 sends a second.
 const COUNT: &str = r#"
-#define RS "UAV(u0)"
+#define RS "UAV(u0, flags=DATA_VOLATILE)"
 RWByteAddressBuffer sum : register(u0);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]

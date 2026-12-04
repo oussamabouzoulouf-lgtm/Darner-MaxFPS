@@ -3311,12 +3311,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             options.color_width = planes.size[0];
             options.color_height = planes.size[1];
             options.on_error_callback = Some(present_error);
+            let recompose = on && ui_recomposition_wanted(planes.overlay.is_some(), crate::host::hdr_active());
+            if recompose {
+                options.enable_user_interface_recomposition = abi::TRUE;
+            }
             // SAFETY: filled options for viewport 0, on the presenting thread.
             let code = unsafe { set_options(&viewport, &options) };
             tracing::info!(
                 frame,
                 on,
                 times = if on { generated + 1 } else { 0 },
+                ui_recomposition = recompose,
                 code,
                 result = abi::result_name(code),
                 "DLSS Frame Generation switched"
@@ -3441,6 +3446,19 @@ static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
 const FG_DISABLED: u64 = u64::MAX;
 const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
 static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
+
+/// `DARNER_FG_UI_RECOMP=1` (off): DLSS Frame Generation is set with
+/// `enableUserInterfaceRecomposition`, so it interpolates the scene alone and
+/// lays the interface plane back over each generated frame, instead of
+/// interpolating a picture the interface is part of. Only where that plane is
+/// tagged as the interface's colour and alpha ([`present_begins`]: a present
+/// with an interface plane, not on an HDR output, where only the scene is
+/// tagged). The minimap and the round icons over it smeared into the scene
+/// in generated frames, the stats panel too, with the plane tagged and the
+/// option off (RTX 4080, 1440p DLSS Quality, FG 2X, 2026-12-03).
+fn ui_recomposition_wanted(interface_plane: bool, hdr: bool) -> bool {
+    interface_plane && !hdr && crate::asked_for!("DARNER_FG_UI_RECOMP")
+}
 
 fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
@@ -4555,6 +4573,15 @@ mod framegen_tests {
         // frame. In DXGI flip-discard mode, at least 8 swap chain buffers are required so that
         // the GPU and compositor never run out of back buffers while presenting.
         const { assert!(crate::host::BUFFERS >= 8, "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation") };
+    }
+
+    #[test]
+    fn ui_recomposition_needs_a_tagged_interface_plane() {
+        // No interface plane, or an HDR output (only the scene tagged): never,
+        // whatever DARNER_FG_UI_RECOMP says.
+        assert!(!super::ui_recomposition_wanted(false, false));
+        assert!(!super::ui_recomposition_wanted(false, true));
+        assert!(!super::ui_recomposition_wanted(true, true));
     }
 
     #[test]

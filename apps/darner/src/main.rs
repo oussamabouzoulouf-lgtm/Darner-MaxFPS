@@ -745,18 +745,6 @@ fn main() -> Result<()> {
             play::clear_stale_shaders(named_cache);
         }
     }
-    // Custom launchers call `run --execute` (not `play`): put the measured defaults
-    // and a log file in place before tracing starts, then preload below. The returned
-    // flag is the F1-saved console (Series S/X), which must drive `run` — the CLI
-    // `--console` alone used to ignore a saved Resolution / Console row.
-    #[cfg(windows)]
-    let execute_series_s = if let Command::Run { execute: true, console, .. } = &cli.command {
-        Some(play::apply_execute_env(matches!(console, Console::SeriesS)))
-    } else {
-        None
-    };
-    #[cfg(not(windows))]
-    let execute_series_s: Option<bool> = None;
     darner_core::logging::init("info");
     match cli.command {
         Command::Inspect {
@@ -915,9 +903,6 @@ fn main() -> Result<()> {
             // (A DLL the launcher names wins: one MFG Unlocker, not two.)
             #[cfg(windows)]
             if execute {
-                // Same first-start / empty-cache shader preload window as `darner play`.
-                // Without it, custom launchers compile shaders during gameplay (~7 fps freezes).
-                play::run_preload_if_needed(&exe);
                 if std::env::var_os("DARNER_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
                     play::load_mfg();
                 } else {
@@ -927,11 +912,6 @@ fn main() -> Result<()> {
             // The mods folder is every path's, not only play's: a script that runs the
             // title directly loads the same DLLs.
             play::load_mods();
-            let console = match execute_series_s {
-                Some(true) => Console::SeriesS,
-                Some(false) => Console::SeriesX,
-                None => console,
-            };
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]

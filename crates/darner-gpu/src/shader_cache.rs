@@ -393,6 +393,10 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     use darner_shader::emit;
     // (The container's name as run logs give it, for the settings that name programs.)
     let translate = |c: &[u8]| {
+        // Only a miss translates: a pipeline waiting for this one is told
+        // (`pipeline::make::compile_begins`).
+        #[cfg(windows)]
+        crate::pipeline::translation_begins();
         let _turn = worker_turn();
         let hash = blake3::hash(c).to_hex();
         let run = || match &link {
@@ -1081,6 +1085,8 @@ mod tests {
             "DARNER_BVH_NO_HIT",
             "DARNER_BVH_BUILDER",
             "DARNER_RDNA_FLOAT",
+            // (on an NVIDIA host `host_rdna` is `host_float`)
+            "DARNER_HOST_FLOAT",
             // #404: keyed only when on, beside DARNER_BVH_NO_HIT.
             "DARNER_PORT_CBV",
             // Keyed only when set, as above (program_loop_limit: the named programs' own key).

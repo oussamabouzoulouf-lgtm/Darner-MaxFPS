@@ -74,6 +74,7 @@ fn a_copy_held_page_by_page_is_title_memory_on_the_card() {
         paged: Some(paged.clone()),
         seen: None,
         onepass: Default::default(),
+        sparse: None,
     });
     let shadow = Arc::new(shadow);
     super::carded(&shadow);
@@ -203,6 +204,7 @@ fn a_window_held_page_by_page_round_trip_in_mode_two() {
         paged: Some(paged.clone()),
         seen: None,
         onepass: Default::default(),
+        sparse: None,
     });
     let shadow = Arc::new(shadow);
     super::carded(&shadow);
@@ -351,6 +353,7 @@ fn a_window_written_straight_into_its_tiles_round_trip_in_mode_three() {
         paged: Some(paged.clone()),
         seen: None,
         onepass: Default::default(),
+        sparse: None,
     });
     // (As `made_window` does for such a window.)
     shadow.card.as_ref().unwrap().nomirror.off.store(true, Ordering::SeqCst);
@@ -507,6 +510,7 @@ fn a_hot_page_moves_to_the_card_and_back_byte_exact_in_mode_four() {
         paged: Some(paged.clone()),
         seen: None,
         onepass: Default::default(),
+        sparse: None,
     });
     shadow.card.as_ref().unwrap().nomirror.off.store(true, Ordering::SeqCst);
     let shadow = Arc::new(shadow);

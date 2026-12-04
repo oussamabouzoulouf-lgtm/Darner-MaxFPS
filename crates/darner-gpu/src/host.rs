@@ -2494,6 +2494,14 @@ fn create() -> anyhow::Result<Host> {
             let amd = crate::indirect::amd(&device);
             let forced = std::env::var_os("DARNER_HOST_RDNA").is_some_and(|v| v == "1");
             darner_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            // NVIDIA's own float forms are written only where `DARNER_HOST_FLOAT` asks
+            // (`darner_shader::emit::host_float`, off by default; not with the RDNA forms).
+            let nvidia = crate::indirect::nvidia(&device);
+            darner_shader::emit::set_host_nvidia(nvidia);
+            let float = darner_shader::emit::host_float();
+            if nvidia && !forced && float != 0 {
+                tracing::info!(bits = float, "DARNER_HOST_FLOAT: the console's max, min, med3 and legacy products in NVIDIA's own float forms");
+            }
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
@@ -2556,7 +2564,7 @@ fn create() -> anyhow::Result<Host> {
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         say_separation_switches();
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -2576,7 +2584,9 @@ fn create() -> anyhow::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
-        })
+        };
+        crate::pool::note_card(host.discrete_nvidia());
+        Ok(host)
     }
 }
 
@@ -3607,7 +3617,7 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
 }
 "#;
 const PLANE_STEPS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
+#define RS "DescriptorTable(SRV(t0, flags=DATA_VOLATILE), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<uint> twin : register(t0);
 [RootSignature(RS)]
 float plane(float4 p : SV_Position) : SV_Depth {
@@ -3615,7 +3625,7 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 const PLANE_FLOATS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
+#define RS "DescriptorTable(SRV(t0, flags=DATA_VOLATILE), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<float> twin : register(t0);
 [RootSignature(RS)]
 float plane(float4 p : SV_Position) : SV_Depth {
@@ -5382,7 +5392,7 @@ fn take_card_jobs(n: u32, cap: u32, counted: &mut bool) -> Option<u32> {
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
 /// those steps.
 pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE), UAV(u1, flags=DATA_VOLATILE), UAV(u2, flags=DATA_VOLATILE), UAV(u3, flags=DATA_VOLATILE)"
 // The bytes of a slot of `capture`: a piece as hashed, 64 KiB widened to 16 bytes at both ends.
 #define SLOT 65600u
 cbuffer Span : register(b0) {
@@ -5536,7 +5546,7 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
 /// `(piece, out_at_bytes)` jobs for a `(copy, hashes, mode)` group. Produces
 /// bit-identical hashes and `differs` dwords to [`CARD_COMPARE`].
 pub(crate) const CARD_COMPARE_BATCH: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0, flags=DATA_VOLATILE), SRV(t1, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE), UAV(u1, flags=DATA_VOLATILE)"
 cbuffer Batch : register(b0) {
     uint skew;     // where the copy starts in its piece 0
     uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
@@ -5864,6 +5874,14 @@ struct Deferred {
     /// last title copy (`DARNER_REFRESH_WITHIN`, on unless `0`): skips
     /// sub-ranges already covered by earlier refreshes in the same run.
     refreshed_spans: std::collections::HashMap<usize, Vec<(usize, usize)>, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Refreshes merged as they are recorded ([`merge_refreshes`]): per host
+    /// copy, the place in `copies` of its last refresh step.
+    merge_last: ByCopy<usize>,
+    /// `copies` looked through up to here, and the first place after the
+    /// last step there that is neither a refresh nor a fill: a refresh may
+    /// grow only a refresh step at or after it.
+    merge_scanned: usize,
+    merge_clean_from: usize,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -5952,6 +5970,14 @@ impl Deferred {
 
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
+    /// Steps were put among the recorded ones (or all were cleared, `len`
+    /// 0): no refresh recorded up to now is grown by a later one.
+    pub(crate) fn forget_merges(&mut self, len: usize) {
+        self.merge_last.clear();
+        self.merge_scanned = len;
+        self.merge_clean_from = len;
+    }
+
     fn title_written(&mut self) {
         self.refreshed.clear();
         self.refreshed_spans.clear();
@@ -5980,6 +6006,7 @@ impl Deferred {
         self.kept.trim();
         self.bound.trim();
         self.refreshed.trim();
+        self.forget_merges(0);
         self.refreshed_spans.trim();
         self.gpu_written.trim();
         self.filled.trim();
@@ -9641,6 +9668,13 @@ impl Host {
     /// lists and the compare); made aside ([`made_aside`]) at the first ask.
     /// A copy goes to the card's memory only if it has: a buffer made before
     /// then keeps its copy in the PC's memory.
+    /// Whether the card's compare work is made ([`Host::card_ready`] made it): a take's page plans
+    /// reach the queue only then (`card_take` drops them before). `DARNER_PAGE_COMPACT` moves
+    /// tiles only then, since a move taken and never mapped would leave shaders on the old tile.
+    pub(crate) fn card_work_made() -> bool {
+        CARD_SHARED.get().is_some()
+    }
+
     pub(crate) fn card_ready(&self) -> bool {
         static READY: OnceLock<Option<()>> = OnceLock::new();
         static ASKED: std::sync::Once = std::sync::Once::new();
@@ -9850,6 +9884,13 @@ impl Host {
                 }
             }
         }
+        // Windows given memory tile by tile (`crate::sparse`): the tiles
+        // their sends need get it now, on the queue, ahead of the list that
+        // sends; those the card writes itself (declared shader writes) get
+        // it whole.
+        if crate::sparse::on() {
+            crate::sparse::step(&self.queue, &self.device, &mut dirty, declared.iter().map(|d| &d.0));
+        }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
@@ -9968,6 +10009,7 @@ impl Host {
                     // card do them one after the other.
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
+                    let mut states: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)> = Vec::new();
                     if let Some(own) = &own {
                         // Only the private snapshot is immutable for the entire
                         // asynchronous transfer. Keep shared staging on DIRECT.
@@ -9981,7 +10023,7 @@ impl Host {
                             }
                         }
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
-                            upload_slot.as_ref().and_then(upq::Slot::bounce), |shadow| had(shadow));
+                            upload_slot.as_ref().and_then(upq::Slot::bounce), |shadow| had(shadow), &mut states);
                     }
                     for (dirty_at, (shadow, ranges)) in dirty.iter().enumerate() {
                         let Some((staging, before, _)) = shadow.card_sides() else {
@@ -10010,15 +10052,25 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
-                                sent.push(transition(
-                                    &shadow.buffer,
-                                    D3D12_RESOURCE_STATE_COPY_DEST,
-                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                ));
+                                let final_state = if before.is_some() {
+                                    sent.push(transition(
+                                        &shadow.buffer,
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    ));
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                } else {
+                                    D3D12_RESOURCE_STATE_COPY_DEST
+                                };
+                                if let Some(entry) = states.iter_mut().find(|(b, _)| b.as_raw() == raw) {
+                                    entry.1 = final_state;
+                                } else {
+                                    states.push((shadow.buffer.clone(), final_state));
+                                }
                             }
                         }
                     }
@@ -10026,8 +10078,37 @@ impl Host {
                     // (moved whole, or what the CPU wrote since the last send). The tiles' mappings
                     // go to the queue ahead of this list (`pages_map` below).
                     for (shadow, plan) in &pages {
+                        if plan.hot_copies.is_empty() {
+                            continue;
+                        }
+                        let raw = shadow.buffer.as_raw();
+                        let prev = states.iter().find(|(b, _)| b.as_raw() == raw).map(|(_, s)| *s);
+                        // In the `own.is_none()` path, `sent` has not been flushed yet, so a buffer
+                        // queued for `COPY_DEST -> NON_PIXEL_SHADER_RESOURCE` is still in `COPY_DEST`.
+                        let already_dest = prev == Some(D3D12_RESOURCE_STATE_COPY_DEST)
+                            || (own.is_none() && transitioned.contains(&raw));
+                        if let Some(was) = prev
+                            && !already_dest
+                        {
+                            crate::barstat::rb(list, &[transition(&shadow.buffer, was, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        }
                         for copy in &plan.hot_copies {
                             list.CopyBufferRegion(&shadow.buffer, copy.dst, &copy.src, copy.src_offset, copy.len);
+                        }
+                        if let Some(was) = prev
+                            && !already_dest
+                        {
+                            if was == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE {
+                                sent.push(transition(
+                                    &shadow.buffer,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                ));
+                            } else if let Some(entry) = states.iter_mut().find(|(b, _)| b.as_raw() == raw) {
+                                entry.1 = D3D12_RESOURCE_STATE_COPY_DEST;
+                            }
+                        } else if prev.is_none() {
+                            states.push((shadow.buffer.clone(), D3D12_RESOURCE_STATE_COPY_DEST));
                         }
                     }
                     if !sent.is_empty() {
@@ -10107,6 +10188,13 @@ impl Host {
                                 card_pass(list, &run, size as u32, 0, 0, [0; 3]);
                             }
                         }
+                    }
+                    if !states.is_empty() {
+                        let restore: Vec<_> = states
+                            .iter()
+                            .map(|(buf, state)| transition(buf, *state, D3D12_RESOURCE_STATE_COMMON))
+                            .collect();
+                        crate::barstat::rb(list, &restore);
                     }
                     crate::cardmeter::end(list, timed);
                     list.Close()?;
@@ -13069,8 +13157,16 @@ impl Host {
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
                     tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
-                    if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
-                        first_error = Some(text.to_owned());
+                    if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                        #[cfg(test)]
+                        D3D12_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).push((
+                            m.Severity.0,
+                            m.ID.0,
+                            text.to_owned(),
+                        ));
+                        if first_error.is_none() {
+                            first_error = Some(text.to_owned());
+                        }
                     }
                 }
             }
@@ -13260,6 +13356,19 @@ fn refresh_within() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("DARNER_REFRESH_WITHIN"))
 }
+
+/// Refreshes of one host copy merged into one step as the list records them, while only
+/// refreshes and fills stand between (`DARNER_MERGE_REFRESH=1`; off by default here): the
+/// submitting thread looked through ~8,800 refresh steps a frame (RTX 5070, prologue), to
+/// take the same span of each copy (`Batch::add`). Its author measured 30.2 ms against
+/// 31.3 ms a frame (three runs each, a noise of 1-2 ms between runs): off until runs on
+/// this fork show a gain beyond that.
+fn merge_refreshes() -> bool {
+    crate::asked_for!("DARNER_MERGE_REFRESH")
+}
+
+/// Refresh steps [`merge_refreshes`] did not make.
+pub(crate) static MERGED_REFRESHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Checks whether `[start, end)` is already contained in a sorted, non-overlapping
 /// span list; if not, inserts and merges it and returns `false`.
@@ -13530,6 +13639,8 @@ impl HostList {
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        let len = deferred.copies.len();
+        deferred.forget_merges(len);
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -14920,6 +15031,32 @@ impl HostList {
             if refresh_within_covers_or_insert(spans, address, end) {
                 return;
             }
+        }
+        if merge_refreshes() && !shadow.in_place() {
+            let d = &mut *deferred;
+            // Steps since the last look: past one that is neither a refresh nor a fill (it may
+            // write title memory or hand a copy to the card), earlier refreshes are not grown.
+            let end = d.copies.len();
+            for i in d.merge_scanned.min(end)..end {
+                if !matches!(d.copies[i], Step::Refresh(..) | Step::Fill(..)) {
+                    d.merge_clean_from = i + 1;
+                }
+            }
+            d.merge_scanned = end;
+            if let Some(&at) = d.merge_last.get(&ptr)
+                && at >= d.merge_clean_from
+                && let Some(Step::Refresh(was, from, bytes)) = d.copies.get_mut(at)
+                && std::sync::Arc::ptr_eq(was, shadow)
+            {
+                // The submission's batch takes the span of a copy's refreshes between two
+                // such steps anyway (`Batch::add`); here it is one step instead of many.
+                let to = (*from + *bytes).max(address + len);
+                *from = (*from).min(address);
+                *bytes = to - *from;
+                MERGED_REFRESHES.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            d.merge_last.insert(ptr, end);
         }
         deferred
             .copies
@@ -19377,6 +19514,7 @@ impl Meter {
         crate::ramtrim::frame(crate::frame::current());
         crate::shadow::page_report(crate::frame::current());
         crate::shadow::paged_sweep(crate::frame::current());
+        crate::shadow::paged_compact(crate::frame::current());
         // `DARNER_WINDOW_READS=1` / `DARNER_PAGE_BUFFERS=4`: the frame's window reads, then the
         // hot pages' look (which reads them).
         crate::winreads::frame_end(crate::frame::current());
@@ -19594,6 +19732,7 @@ impl Meter {
             crate::procmem::line();
             crate::cardledger::summary_line();
             crate::hwrt::report_line(frames);
+            crate::sparse::line();
             let table_slot_drops = crate::draw::take_table_slot_drops();
             let table_slot_frames = std::mem::take(&mut self.table_slot_frames);
             let table_slot_drops_per_frame = table_slot_drops as f64 / table_slot_frames as f64;
@@ -19689,6 +19828,12 @@ impl Meter {
                 let parts = crate::draw::HEAP_TEXTURE_REST.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
                 let waits = crate::descriptor::LOCK_WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
                 let passes = crate::draw::HEAP_TEXTURE_PASSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                let [stopped, passed_by, passing] = crate::draw::TEX_PASS_DEFERRED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                if stopped + passed_by > 0 {
+                    tracing::info!(
+                        "texture passes and host copies the pool put off (the park refusing to grow), in the last 5 seconds:                          {stopped} passes stopped there, {passed_by} slots passed by and left due in {passing} passes                          (DARNER_TEXTURE_PASS_ON_REFUSAL)"
+                    );
+                }
                 let slots = crate::draw::HEAP_TEXTURE_SLOTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
                 if all > 0 {
                     tracing::info!(
@@ -21630,6 +21775,39 @@ impl Host {
         self.uav_buffer_now(size)
     }
 
+    /// A reserved buffer of `size` bytes in the card's memory with no memory
+    /// of its own: its 64 KiB tiles are given memory one by one
+    /// (`crate::sparse`). Unordered access, as [`Host::uav_buffer`]'s.
+    pub(crate) fn sparse_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1).next_multiple_of(64 << 10),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        // (Buffers are row major whatever the layout says: a reserved one takes
+        // the 64 KiB one by the rules, and row major is what the device asks.)
+        let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..desc };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a reserved buffer.
+        let made = unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };
+        match made {
+            Ok(()) => buffer,
+            Err(e) => {
+                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                    tracing::warn!(error = %e, size, "no reserved buffer for a window of title memory: it is made whole");
+                }
+                None
+            }
+        }
+    }
+
     /// [`Host::uav_buffer`], made now.
     pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
@@ -21967,6 +22145,17 @@ impl Host {
             Some(out)
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) static D3D12_ERRORS: Mutex<Vec<(i32, i32, String)>> = Mutex::new(Vec::new());
+
+/// Drains and returns all D3D12 error/corruption messages (`severity <= ERROR`)
+/// observed by [`Host::log_messages`] since the last call (including messages
+/// drained internally by [`Host::submit`]).
+#[cfg(test)]
+pub(crate) fn take_d3d12_errors() -> Vec<(i32, i32, String)> {
+    std::mem::take(&mut *D3D12_ERRORS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 pub(crate) fn transition(

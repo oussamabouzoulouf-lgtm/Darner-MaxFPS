@@ -39,7 +39,7 @@ pub(crate) fn on() -> bool {
 /// equal and the card's word is another one, it is counted, and the first
 /// found is kept: its offset, the card's value, the CPU's.
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0, flags=DATA_VOLATILE), SRV(t1, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
 cbuffer Look : register(b0) { uint at; uint words; uint was; uint now; uint found_at; };
 ByteAddressBuffer card : register(t0);
 ByteAddressBuffer cpu : register(t1);
@@ -1027,6 +1027,8 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
+        let _ = host.log_messages();
+        let _ = crate::host::take_d3d12_errors();
         let buffers: Vec<_> = sizes.iter().enumerate().map(|(i, &n)| title_of(resource + i, i == 0, n)).collect();
         let slow = Slow::new(host);
         let (out, out_data) = host.shared_buffer(1 << 20).unwrap();
@@ -1154,6 +1156,11 @@ mod tests {
             "copies at their place, bytes, out of host copies, into textures: {:?}",
             super::place::STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect::<Vec<_>>()
         );
+        if cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DEBUG") {
+            let _ = host.log_messages();
+            let errs = crate::host::take_d3d12_errors();
+            assert!(errs.is_empty(), "D3D12 debug errors during in_order stress: {errs:?}");
+        }
     }
 
     /// Two buffers with two sides.

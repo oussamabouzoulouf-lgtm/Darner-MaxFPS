@@ -48,7 +48,7 @@ pub(crate) mod batch;
 pub(crate) mod merge;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0, flags=DATA_VOLATILE), SRV(t1, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE), UAV(u1, flags=DATA_VOLATILE)"
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -307,6 +307,11 @@ fn vendor(device: &ID3D12Device) -> Option<u32> {
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
     vendor(device) == Some(0x1002)
+}
+
+/// Whether `device` is an NVIDIA card's.
+pub(crate) fn nvidia(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x10de)
 }
 
 /// Whether `device`'s card runs indirect dispatches of more than 65,535

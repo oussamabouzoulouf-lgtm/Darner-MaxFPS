@@ -462,12 +462,28 @@ pub(crate) struct HostPipeline {
     /// (`darner_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// True when the graphics pipeline can write depth or stencil.
+    pub(crate) writes_depth: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+}
+
+/// Whether `d` can write the depth or stencil plane.
+pub(crate) fn writes_depth_or_stencil(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    let op_writes = |op: D3D12_DEPTH_STENCILOP_DESC| {
+        op.StencilFailOp != D3D12_STENCIL_OP_KEEP
+            || op.StencilDepthFailOp != D3D12_STENCIL_OP_KEEP
+            || op.StencilPassOp != D3D12_STENCIL_OP_KEEP
+    };
+    let writes_z = d.DepthEnable.as_bool() && d.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+    let writes_s = d.StencilEnable.as_bool()
+        && d.StencilWriteMask != 0
+        && (op_writes(d.FrontFace) || op_writes(d.BackFace));
+    writes_z || writes_s
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -735,12 +751,14 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                writes_depth: false,
                 state: String::new(),
             });
         }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        let writes_depth = writes_depth_or_stencil(&g.depth);
         let depth_bounds = if g.depth_bounds {
             if host.depth_bounds() {
                 true
@@ -833,6 +851,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                writes_depth,
                 state: String::new(),
             });
         }
@@ -960,6 +979,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            writes_depth,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -3518,5 +3538,41 @@ mod tests {
         // SAFETY: valid graphics PSO desc.
         unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) }
             .expect("color-only stream with ForcedSampleCount=1 must build PSO");
+    }
+
+    #[test]
+    fn writes_depth_or_stencil_detects_read_only_states() {
+        let mut ds = D3D12_DEPTH_STENCIL_DESC::default();
+        assert!(!super::writes_depth_or_stencil(&ds));
+
+        // Depth test enabled with ZERO write mask is read-only.
+        ds.DepthEnable = true.into();
+        ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        assert!(!super::writes_depth_or_stencil(&ds));
+
+        // Depth test enabled with ALL write mask writes depth.
+        ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        assert!(super::writes_depth_or_stencil(&ds));
+
+        // Stencil enabled with write mask 0 or all-KEEP ops is read-only.
+        ds.DepthEnable = false.into();
+        ds.StencilEnable = true.into();
+        ds.StencilWriteMask = 0;
+        ds.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        assert!(!super::writes_depth_or_stencil(&ds));
+
+        ds.StencilWriteMask = 0xFF;
+        ds.FrontFace = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP,
+            StencilFunc: D3D12_COMPARISON_FUNC_EQUAL,
+        };
+        ds.BackFace = ds.FrontFace;
+        assert!(!super::writes_depth_or_stencil(&ds));
+
+        // Non-KEEP stencil op with non-zero write mask writes stencil.
+        ds.BackFace.StencilDepthFailOp = D3D12_STENCIL_OP_INCR_SAT;
+        assert!(super::writes_depth_or_stencil(&ds));
     }
 }

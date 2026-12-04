@@ -981,15 +981,28 @@ static HOST_WRITTEN: std::sync::RwLock<Option<std::collections::HashSet<usize>>>
 /// lock-free on the hot memory-remap/free path (`crate::watch`).
 static HOST_WRITTEN_RANGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[derive(Clone, Copy)]
+struct HostWrittenEntry {
+    bytes: u64,
+    dimension: u32,
+    width: u32,
+    height: u32,
+    layers_levels: u32,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    resource: usize,
+}
+
 #[derive(Default)]
 struct WrittenAt {
-    map: std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>,
+    map: std::collections::BTreeMap<u64, HostWrittenEntry>,
     max_bytes: u64,
 }
 
 impl WrittenAt {
-    fn insert(&mut self, address: u64, entry: (u64, u32, u32, u32, u32, usize)) {
-        self.max_bytes = self.max_bytes.max(entry.0);
+    fn insert(&mut self, address: u64, entry: HostWrittenEntry) {
+        self.max_bytes = self.max_bytes.max(entry.bytes);
         if self.map.insert(address, entry).is_none() {
             HOST_WRITTEN_RANGES.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -997,7 +1010,7 @@ impl WrittenAt {
 
     fn remove_resource(&mut self, resource: usize) {
         let before = self.map.len();
-        self.map.retain(|_, d| d.5 != resource);
+        self.map.retain(|_, e| e.resource != resource);
         let removed = before - self.map.len();
         if removed != 0 {
             HOST_WRITTEN_RANGES.fetch_sub(removed, std::sync::atomic::Ordering::Release);
@@ -1012,7 +1025,7 @@ impl WrittenAt {
             return false;
         }
         let low = start.saturating_sub(self.max_bytes);
-        self.map.range(low..end).any(|(&at, d)| at.saturating_add(d.0) > start)
+        self.map.range(low..end).any(|(&at, e)| at.saturating_add(e.bytes) > start)
     }
 
     fn take_overlapping(&mut self, start: u64, end: u64) -> Vec<usize> {
@@ -1023,15 +1036,15 @@ impl WrittenAt {
         let keys: Vec<u64> = self
             .map
             .range(low..end)
-            .filter_map(|(&at, d)| (at.saturating_add(d.0) > start).then_some(at))
+            .filter_map(|(&at, e)| (at.saturating_add(e.bytes) > start).then_some(at))
             .collect();
         if keys.is_empty() {
             return Vec::new();
         }
         let mut resources = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some(d) = self.map.remove(&key) {
-                resources.push(d.5);
+            if let Some(e) = self.map.remove(&key) {
+                resources.push(e.resource);
             }
         }
         if !resources.is_empty() {
@@ -1132,8 +1145,34 @@ fn record_host_written(resource: usize, address: u64, bytes: u64, words: &[u32; 
         HOST_WRITTEN_AT
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(address, (bytes, words[4], words[6], words[7], words[8], resource));
+            .insert(
+                address,
+                HostWrittenEntry {
+                    bytes,
+                    dimension: words[0],
+                    width: words[4],
+                    height: words[6],
+                    layers_levels: words[7],
+                    format: words[8],
+                    sample_count: words[9],
+                    sample_quality: words[10],
+                    resource,
+                },
+            );
     }
+}
+
+#[cfg(test)]
+pub(crate) fn note_host_written_at_for_test(address: u64, resource: This, bytes: u64, words: &[u32; 14]) {
+    record_host_written(resource as usize, address, bytes, words);
+}
+
+#[cfg(test)]
+pub(crate) fn forget_host_written(resource: This) {
+    HOST_WRITTEN_AT
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_resource(resource as usize);
 }
 
 fn record_host_written_view(resource: usize, address: u64, bytes: u64) {
@@ -1271,15 +1310,20 @@ pub(crate) fn remapped(at: usize, len: usize) {
 }
 
 /// The title texture the host copied into whose memory starts at `address`
-/// and that is laid out as description words `desc` say (width, height,
-/// layers and levels, a format of the same family): a view the title
-/// places there reads what the copy wrote ([`crate::resource::texture_at`]).
+/// and that is laid out as description words `desc` say (dimension, width,
+/// height, layers and levels, sample description, a format of the same
+/// family): a view the title places there reads what the copy wrote
+/// ([`crate::resource::texture_at`]).
 pub(crate) fn host_written_like(address: u64, desc: &[u32; 14]) -> Option<This> {
     let table = HOST_WRITTEN_AT.read().unwrap_or_else(|e| e.into_inner());
-    let &(_, width, height, layers_levels, format, resource) = table.map.get(&address)?;
+    let &e = table.map.get(&address)?;
     let family = |f: u32| crate::resource::family(crate::resource::pc_format(f));
-    (desc[5] == 0 && (desc[4], desc[6], desc[7]) == (width, height, layers_levels) && family(desc[8]) == family(format))
-        .then_some(resource as This)
+    (desc[0] == e.dimension
+        && desc[5] == 0
+        && (desc[4], desc[6], desc[7]) == (e.width, e.height, e.layers_levels)
+        && (desc[9], desc[10]) == (e.sample_count, e.sample_quality)
+        && family(desc[8]) == family(e.format))
+        .then_some(e.resource as This)
 }
 
 /// Views made after the host copied into the texture at their memory, of
@@ -1291,19 +1335,45 @@ pub(crate) fn host_written_like(address: u64, desc: &[u32; 14]) -> Option<This> 
 static SEEDS: std::sync::RwLock<Option<HashMap<usize, usize>>> = std::sync::RwLock::new(None);
 
 /// A title texture the host copied into at `address` whose levels a view
-/// with description words `desc` can take: the same width, height and
-/// layers, the same bytes per element or block, no fewer levels.
+/// with description words `desc` can take: the same dimension, width, height,
+/// layers and sample description, the same bytes per element or block, no
+/// fewer levels.
 pub(crate) fn host_written_block_like(address: u64, desc: &[u32; 14]) -> Option<This> {
     let table = HOST_WRITTEN_AT.read().unwrap_or_else(|e| e.into_inner());
-    let &(_, width, height, layers_levels, format, resource) = table.map.get(&address)?;
-    let block = |f: u32| crate::resource::element(crate::resource::pc_format(f));
-    (desc[5] == 0
-        && (desc[4], desc[6]) == (width, height)
-        && desc[7] & 0xFFFF == layers_levels & 0xFFFF
-        && (1..=layers_levels >> 16).contains(&(desc[7] >> 16))
-        && block(desc[8]).is_some()
-        && block(desc[8]) == block(format))
-    .then_some(resource as This)
+    let &e = table.map.get(&address)?;
+    let pc_a = crate::resource::pc_format(desc[8]);
+    let pc_b = crate::resource::pc_format(e.format);
+    let e_words = [
+        e.dimension,
+        0,
+        0,
+        0,
+        e.width,
+        0,
+        e.height,
+        e.layers_levels,
+        e.format,
+        e.sample_count,
+        e.sample_quality,
+        0,
+        0,
+        0,
+    ];
+    let e_mips = crate::resource::words_mip_count(&e_words);
+    let d_mips = crate::resource::words_mip_count(desc);
+    (desc[0] == e.dimension
+        && desc[5] == 0
+        && (desc[4], desc[6]) == (e.width, e.height)
+        && desc[7] & 0xFFFF == e.layers_levels & 0xFFFF
+        && (1..=e_mips).contains(&d_mips)
+        && (desc[9], desc[10]) == (e.sample_count, e.sample_quality)
+        && !matches!(pc_a, 68 | 69)
+        && !matches!(pc_b, 68 | 69)
+        && crate::device::planes(pc_a) == Some(1)
+        && crate::device::planes(pc_b) == Some(1)
+        && crate::resource::element(pc_a).is_some()
+        && crate::resource::element(pc_a) == crate::resource::element(pc_b))
+    .then_some(e.resource as This)
 }
 
 /// View resource `view` takes its levels from `source` at its first use, and
@@ -1337,9 +1407,22 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     else {
         return false;
     };
+    if windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from) {
+        return false;
+    }
     // SAFETY: live textures.
     let (of_to, of_from) = unsafe { (to.GetDesc(), from.GetDesc()) };
-    let layers = u32::from(of_to.DepthOrArraySize.max(1));
+    if of_to.Dimension != of_from.Dimension
+        || of_to.SampleDesc.Count != 1
+        || of_from.SampleDesc.Count != 1
+        || crate::device::planes(of_to.Format.0 as u32) != Some(1)
+        || crate::device::planes(of_from.Format.0 as u32) != Some(1)
+    {
+        return false;
+    }
+    let is_3d = of_to.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let layers = if is_3d { 1 } else { u32::from(of_to.DepthOrArraySize.max(1)) };
+    let layers_from = if is_3d { 1 } else { u32::from(of_from.DepthOrArraySize.max(1)) };
     let (levels_to, levels_from) = (u32::from(of_to.MipLevels.max(1)), u32::from(of_from.MipLevels.max(1)));
     // Either host copy may begin at a later level than the title's (held
     // levels): the view's level k is title level k + its base, the
@@ -1347,7 +1430,10 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
     let base = |r: This| crate::resource::made_copy(r).map_or(0, |c| c.base);
     let (base_to, base_from) = (base(view), base(source));
     let Some(shift) = base_to.checked_sub(base_from) else { return false };
-    if levels_to + shift > levels_from || layers != u32::from(of_from.DepthOrArraySize.max(1)) {
+    if levels_to + shift > levels_from
+        || layers != layers_from
+        || (is_3d && ((u32::from(of_from.DepthOrArraySize) >> shift.min(31)).max(1)) != u32::from(of_to.DepthOrArraySize))
+    {
         return false;
     }
     let mut parts = Vec::new();
@@ -1356,26 +1442,36 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         for level in 0..levels_to {
             let (mut a, mut b) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
             let (mut rows, mut total) = (0u32, 0u64);
+            let (mut rows_b, mut total_b) = (0u32, 0u64);
             let (sf, st) = (level + shift + layer * levels_from, level + layer * levels_to);
             // SAFETY: plain queries of one subresource each.
             unsafe {
                 host.device.GetCopyableFootprints(&of_from, sf, 1, 0, Some(&mut a), Some(&mut rows), None, Some(&mut total));
-                host.device.GetCopyableFootprints(&of_to, st, 1, 0, Some(&mut b), None, None, None);
+                host.device.GetCopyableFootprints(&of_to, st, 1, 0, Some(&mut b), Some(&mut rows_b), None, Some(&mut total_b));
             }
             let (fa, fb) = (a.Footprint, b.Footprint);
-            if (fa.Width, fa.Height, fa.Depth, fa.RowPitch) != (fb.Width, fb.Height, fb.Depth, fb.RowPitch) {
+            if total == u64::MAX
+                || total_b == u64::MAX
+                || rows == 0
+                || rows != rows_b
+                || fa.RowPitch == 0
+                || (fa.Width, fa.Height, fa.Depth, fa.RowPitch) != (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+            {
                 return false;
             }
             at = at.next_multiple_of(512);
             a.Offset = at;
             b.Offset = at;
             parts.push((sf, st, a, b));
-            at += u64::from(fa.RowPitch) * u64::from(rows) * u64::from(fa.Depth.max(1));
+            let slice_bytes = total.max(total_b).max(u64::from(fa.RowPitch) * u64::from(rows) * u64::from(fa.Depth.max(1)));
+            let Some(next) = at.checked_add(slice_bytes) else { return false };
+            at = next;
         }
     }
-    let Some(buffer) = host.uav_buffer(at.max(512)) else { return false };
-    crate::cardledger::retag(&buffer, crate::cardledger::Kind::Scratch);
-    list.keep(&buffer);
+    if parts.is_empty() {
+        return false;
+    }
+    let Some(buffer) = list.copy_scratch(at.max(512)) else { return false };
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, view, COPY_DEST);
     let location = |r: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, any: D3D12_TEXTURE_COPY_LOCATION_0| D3D12_TEXTURE_COPY_LOCATION {
@@ -1385,7 +1481,8 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         Anonymous: any,
     };
     // SAFETY: an open list; live resources in the states set above; the
-    // buffer (common, promoted to a copy destination) holds every part.
+    // buffer (common, promoted to a copy destination) holds every part, and
+    // is returned to COMMON before pool reuse.
     unsafe {
         for &(sf, _, a, _) in &parts {
             let into = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: a });
@@ -1393,12 +1490,14 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
             { let _m = crate::marks::copy(&*list.list, "ours: texture seed, out"); list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None); }
         }
         let barrier = crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        list.list.ResourceBarrier(&[barrier]);
+        crate::barstat::rb(&list.list, &[barrier]);
         for &(_, st, _, b) in &parts {
             let into = location(to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: st });
             let out = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: b });
             { let _m = crate::marks::copy(&*list.list, "ours: texture seed, out"); list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None); }
         }
+        let done = crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        crate::barstat::rb(&list.list, &[done]);
     }
     true
 }
@@ -1417,10 +1516,10 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
             .map
             .range(low..=address)
             .rev()
-            .find(|&(&at, d)| address < at.saturating_add(d.0))
-            .map(|(&at, &d)| (at, d))
+            .find(|&(&at, e)| address < at.saturating_add(e.bytes))
+            .map(|(&at, &e)| (at, e))
     };
-    if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
+    if let Some((at, e)) = hit {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
             tracing::warn!(
@@ -1431,11 +1530,11 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
                 view_layers_levels = format_args!("{:#x}", desc[7]),
                 view_format = desc[8],
                 copied_address = format_args!("{at:#x}"),
-                copied_bytes = bytes,
-                copied_width = width,
-                copied_height = height,
-                copied_layers_levels = format_args!("{layers_levels:#x}"),
-                copied_format = format,
+                copied_bytes = e.bytes,
+                copied_width = e.width,
+                copied_height = e.height,
+                copied_layers_levels = format_args!("{:#x}", e.layers_levels),
+                copied_format = e.format,
                 "HERO LEAD: a placed texture view lies in the memory of a texture the host copied into: it is filled from title memory, which the copy never reached"
             );
         }
@@ -4761,6 +4860,70 @@ mod spare_linear_tests {
         let all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(all.1, 0, "bytes stayed after the trim");
         assert!(all.0.values().all(Vec::is_empty), "buffers stayed after the trim");
+    }
+
+    /// `seed_pending` handles 3D textures (`DepthOrArraySize` is depth, not
+    /// array layers) and cross-family 2D textures (`BC3_TYPELESS -> BC7_TYPELESS`)
+    /// without emitting D3D12 errors or overflowing subresource indices.
+    #[cfg(windows)]
+    #[test]
+    fn seed_pending_handles_3d_and_cross_family_2d_cleanly() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::{GUID, Interface};
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DEBUG") {
+            assert!(host.device.cast::<ID3D12InfoQueue>().is_ok(), "D3D12 debug info queue must be active");
+        }
+        let _ = host.log_messages();
+
+        let null = std::ptr::null();
+        let iid = |g: GUID| crate::object::guid(g.data1, g.data2, g.data3, g.data4);
+        let make_tex = |dim: u32, w: u32, h: u32, d: u16, mips: u16, format: u32| -> This {
+            let desc: [u32; 14] = [
+                dim, 0, 0, 0, w, 0, h, u32::from(d) | (u32::from(mips) << 16), format, 1, 0, 0, 0, 0,
+            ];
+            let props = [1u32, 0, 0, 0, 0];
+            let mut out = null;
+            assert_eq!(
+                crate::resource::create_committed(
+                    null, props.as_ptr().cast(), 0, desc.as_ptr().cast(), 0, null.cast(),
+                    &iid(ID3D12Resource::IID), &mut out,
+                ),
+                crate::object::S_OK
+            );
+            out
+        };
+
+        // 1) 3D textures: 8x8x4 R8G8B8A8_UNORM (28) -> R8G8B8A8_TYPELESS (27), 2 mips.
+        // Previously `layers = DepthOrArraySize` treated depth=4 as 4 array layers (8 subresources
+        // instead of 2) and failed Close() with 0x80070057!
+        let src_3d = make_tex(4, 8, 8, 4, 2, 28);
+        let dst_3d = make_tex(4, 8, 8, 4, 2, 27);
+        // 2) Cross-family 2D textures: 16x16 BC3_TYPELESS (76) -> BC7_TYPELESS (97), 2 mips.
+        let src_2d = make_tex(3, 16, 16, 1, 2, 76);
+        let dst_2d = make_tex(3, 16, 16, 1, 2, 97);
+
+        let list = host.new_list().unwrap();
+        seed_later(dst_3d, src_3d);
+        assert!(seed_pending(&list, dst_3d), "3D seed_pending must succeed");
+        seed_later(dst_2d, src_2d);
+        assert!(seed_pending(&list, dst_2d), "cross-family 2D seed_pending must succeed");
+        // Self-seed must be rejected safely.
+        seed_later(src_3d, src_3d);
+        assert!(!seed_pending(&list, src_3d), "self-seed must return false");
+
+        list.close();
+        assert_eq!(host.log_messages(), None, "D3D12 errors during seed_pending close");
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None, "D3D12 errors during seed_pending execute");
+
+        let release = |o: This| crate::object::slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [src_3d, dst_3d, src_2d, dst_2d] {
+            assert_eq!(release(object), 0);
+        }
     }
 }
 

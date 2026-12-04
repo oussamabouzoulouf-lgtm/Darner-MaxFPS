@@ -22,7 +22,7 @@ use crate::host::Host;
 use crate::streamline::{COLOUR, OUTPUT, Upscale};
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> source : register(t0);
 RWTexture2D<float4> output : register(u0);
 SamplerState smooth_ : register(s0);

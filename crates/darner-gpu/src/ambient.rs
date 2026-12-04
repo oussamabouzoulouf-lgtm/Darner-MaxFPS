@@ -347,7 +347,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), DescriptorTable(UAV(u0, flags=DATA_VOLATILE)), UAV(u1, flags=DATA_VOLATILE), UAV(u2, flags=DATA_VOLATILE)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -867,7 +867,7 @@ pub(crate) fn neutral_uav(words: Option<&[u32; 10]>) -> bool {
 }
 
 const NEUTRAL_SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0))"
+#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0, flags=DATA_VOLATILE))"
 cbuffer Params : register(b0) { float level; uint width; uint height; };
 RWTexture2D<uint> light : register(u0);
 uint pack(float3 c) {

@@ -19,7 +19,7 @@ use windows::core::s;
 use super::{Host, HostList, transition};
 
 pub(super) const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0)"
+#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0, flags=DATA_VOLATILE, visibility=SHADER_VISIBILITY_PIXEL)"
 cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; float solid; uint wide; uint high; uint pq; float paper_white; uint s2; };
 ByteAddressBuffer picture : register(t0);
 // SMPTE ST 2084 (PQ) and linear BT.709 to BT.2020, as in compose.rs.

@@ -49,6 +49,11 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+    /// Its build went past the pipeline library to the driver's compiler, or
+    /// translates a shader afresh ([`compile_begins`]).
+    compiling: AtomicBool,
+    /// When that began (`host::now_ms`), for [`compile_grace`].
+    compile_at: AtomicU64,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
@@ -395,6 +400,8 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            compiling: AtomicBool::new(false),
+            compile_at: AtomicU64::new(0),
             maker: AtomicU64::new(0),
             waiters: AtomicU32::new(0),
             building: Mutex::new(()),
@@ -437,6 +444,7 @@ impl Pending {
             } else if self.made.get().is_none() {
                 let mut driver_oom = false;
                 crate::memguard::take_deferred();
+                let _building = Building::begin(self);
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
                 let (built, deferred) = match catch_unwind(AssertUnwindSafe(|| build(&mut driver_oom))) {
@@ -571,8 +579,87 @@ pub(crate) fn hashes(p: &Pending) -> String {
     hashes.join("+")
 }
 
-/// Signalled whenever a worker has made a pipeline.
+/// Signalled whenever a worker has made a pipeline, and when a build goes
+/// to the driver's compiler ([`compile_begins`]).
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// `DARNER_PIPELINE_COMPILE_GRACE_MS=<ms>` (off unless set): a draw stops waiting for its
+/// pipeline once the build has gone past the pipeline library to the driver's compiler (or
+/// translates a shader afresh), and a pass over the screen, a person's mesh or a dispatch
+/// waits at most this long into that; their draws drop until a worker has made it, as they
+/// do past the frame's budget. A load from the library takes milliseconds, a driver compile
+/// hundreds (580-720 ms on average on an RTX 4090), seconds for a big program, so the frame's
+/// budget rarely got it and the frame froze for it first. From johncitizen's VIctory-NVIDIA
+/// c7f3c36e (after VIctory PR #2580 by Kajcsi; its default there 50): moving through new
+/// areas on an RTX 5070 Ti, frames over 50 ms 400 -> 89 a minute, over 100 ms 11.6 -> 1.9.
+/// The price: what the pipeline draws is missing for the frames the compile takes.
+fn compile_grace() -> Option<Duration> {
+    static GRACE: OnceLock<Option<Duration>> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let grace = std::env::var("DARNER_PIPELINE_COMPILE_GRACE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_millis);
+        if let Some(g) = grace {
+            tracing::info!(ms = g.as_millis() as u64, "host pipelines: draws stop waiting once the driver compiles (DARNER_PIPELINE_COMPILE_GRACE_MS)");
+        }
+        grace
+    })
+}
+
+/// Waits [`compile_grace`] cut short.
+static GRACE_CUT: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+fn grace_cut() {
+    let n = GRACE_CUT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(n, "pipeline waits cut short as the driver compiles (DARNER_PIPELINE_COMPILE_GRACE_MS): their draws dropped until made");
+    }
+}
+
+thread_local! {
+    /// The pending pipeline this thread is building ([`Pending::make_with`]).
+    static BUILDING: std::cell::Cell<*const Pending> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Clears [`BUILDING`] when a build ends, a panicking one too.
+struct Building;
+
+impl Building {
+    fn begin(p: &Pending) -> Building {
+        BUILDING.with(|b| b.set(p));
+        Building
+    }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        BUILDING.with(|b| b.set(std::ptr::null()));
+    }
+}
+
+/// The library did not hold the pipeline this thread builds and the driver
+/// compiles it now, or one of its shaders is translated afresh: it is marked,
+/// and threads waiting for pipelines are woken to look again.
+pub(crate) fn compile_begins() {
+    let p = BUILDING.with(|b| b.get());
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: set by `make_with` on this thread for the time of its build,
+    // which is under way: the pending pipeline it borrows is alive.
+    let p = unsafe { &*p };
+    p.compile_at.store(crate::host::now_ms(), Ordering::SeqCst);
+    if !p.compiling.swap(true, Ordering::SeqCst) && compile_grace().is_some() {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
+
+/// Whether `p`'s build went to the compiler at least `grace` ago.
+fn compile_over(p: &Pending, grace: Duration) -> bool {
+    p.compiling.load(Ordering::SeqCst)
+        && crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst)) >= grace.as_millis() as u64
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -1268,7 +1355,14 @@ fn screen_wait_once() -> bool {
 }
 
 /// Waits for a build or a memory deferral. Returns whether the budget ran out.
+#[cfg(test)]
 fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
+    wait_for_pipeline_within(p, started, budget, None)
+}
+
+/// As [`wait_for_pipeline`]; with `grace`, no longer than that once the build
+/// has gone to the driver's compiler ([`compile_grace`]).
+fn wait_for_pipeline_within(p: &Pending, started: Instant, budget: Duration, grace: Option<Duration>) -> bool {
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     // A driver-retry worker can release its claim because another key took the
@@ -1278,7 +1372,18 @@ fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
         && !p.retry_waits()
         && !(p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
     {
-        let rest = budget.saturating_sub(started.elapsed());
+        let mut rest = budget.saturating_sub(started.elapsed());
+        if let Some(grace) = grace
+            && p.compiling.load(Ordering::SeqCst)
+        {
+            let since = crate::host::now_ms().saturating_sub(p.compile_at.load(Ordering::SeqCst));
+            let left = grace.saturating_sub(Duration::from_millis(since));
+            if left.is_zero() {
+                grace_cut();
+                return true;
+            }
+            rest = rest.min(left);
+        }
         if rest.is_zero() {
             return true;
         }
@@ -1480,6 +1585,13 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
         return;
     }
+    // `DARNER_PIPELINE_COMPILE_GRACE_MS`: a draw does not wait for the driver's compile; a
+    // pass over the screen, a person's mesh or a dispatch only the grace into it.
+    let grace = compile_grace().map(|g| if screen || p.graphics.is_none() { g } else { Duration::ZERO });
+    if grace.is_some_and(|g| compile_over(p, g)) {
+        grace_cut();
+        return;
+    }
     // A pipeline whose once-wait is spent is not waited for again: its draws
     // drop at once while the workers build it.
     let once_left = wait_once_left(once, p.waited_ms.load(Ordering::Relaxed));
@@ -1517,7 +1629,7 @@ fn wait_capped(p: &Pending, frame: u64, once: Option<Duration>) {
     if waited_first() && p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.expedited.load(Ordering::Relaxed) {
         QUEUE.lock().unwrap_or_else(|e| e.into_inner()).expedite(p);
     }
-    let timed_out = wait_for_pipeline(p, started, left);
+    let timed_out = wait_for_pipeline_within(p, started, left, grace);
     if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() && !keep_up(p) {
         boost(p, false);
     }
@@ -2507,6 +2619,39 @@ mod tests {
         let own: OnceLock<Option<u32>> = OnceLock::new();
         assert!(settle(&own, None, false));
         assert_eq!(own.get(), Some(&None));
+    }
+
+    #[test]
+    fn the_compile_grace_counts_from_when_the_driver_compiles() {
+        let p = Pending::new(Vec::new(), None);
+        // Not compiling: never over, and the wait runs its budget.
+        assert!(!compile_over(&p, Duration::ZERO));
+        // Compiling for 120 ms or more: over a grace of 50 ms, not of 5 s. (`now_ms`
+        // counts from its first call, so the test waits rather than backdating.)
+        p.compile_at.store(crate::host::now_ms(), Ordering::SeqCst);
+        p.compiling.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(compile_over(&p, Duration::from_millis(50)));
+        assert!(!compile_over(&p, Duration::from_secs(5)));
+        // A wait with a spent grace ends at once, whatever its budget.
+        let began = Instant::now();
+        assert!(wait_for_pipeline_within(&p, began, Duration::from_secs(5), Some(Duration::from_millis(50))));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        // Without a grace (the default), compiling changes nothing: the budget alone ends it.
+        assert!(wait_for_pipeline_within(&p, Instant::now(), Duration::ZERO, None));
+    }
+
+    #[test]
+    fn compile_begins_marks_only_the_pipeline_this_thread_builds() {
+        let p = Pending::new(Vec::new(), None);
+        compile_begins();
+        assert!(!p.compiling.load(Ordering::SeqCst), "no build under way on this thread");
+        {
+            let _building = Building::begin(&p);
+            compile_begins();
+        }
+        assert!(p.compiling.load(Ordering::SeqCst));
+        assert!(BUILDING.with(|b| b.get()).is_null(), "the guard clears it");
     }
 
     #[test]

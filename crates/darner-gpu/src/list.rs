@@ -1056,7 +1056,6 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -1079,33 +1078,72 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
+        1 => {
+            use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+            let aliasable = |r: This| -> Option<(&'static ID3D12Resource, This)> {
+                let copy = crate::resource::host_copy(r)?;
+                if copy.aliased_rt.is_none()
+                    && copy.tiled.is_none()
+                    && !crate::pool::is_pooled(&copy.texture)
+                {
+                    return None;
+                }
+                let tex = crate::resource::host_resource(r)?;
+                if tex.as_raw() != copy.texture.as_raw() {
+                    return None;
+                }
+                list.keep(tex);
+                Some((tex, tex.as_raw().cast_const().cast()))
+            };
+            let first = if b.first.is_null() {
+                std::ptr::null()
             } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
+                aliasable(b.first)?.1
+            };
+            let second = if b.second == 0 {
                 0
             } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
+                aliasable(b.second as This)?.1 as u64
+            };
+            if !first.is_null() && first as u64 == second {
+                return None;
+            }
+            Some(Barrier {
+                kind: 1,
+                flags: 0,
+                first,
+                second,
+                last: 0,
+            })
+        }
+        2 => {
+            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            let first = if b.first.is_null() {
+                std::ptr::null()
             } else {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
+                let tex = crate::resource::twin_resource(b.first)
+                    .or_else(|| crate::resource::host_resource(b.first))?;
+                // SAFETY: a live host resource.
+                if !unsafe { tex.GetDesc() }
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                {
+                    return None;
                 }
-            },
-            ..*b
-        }),
+                list.keep(tex);
+                tex.as_raw().cast_const().cast()
+            };
+            Some(Barrier {
+                kind: 2,
+                flags: 0,
+                first,
+                second: 0,
+                last: 0,
+            })
+        }
         _ => None,
     }
 }
@@ -1526,6 +1564,24 @@ enum TwinPlan {
     Left,
 }
 
+/// Whether `(a, b)` is a D3D12-permitted uncompressed <-> BC copy pair:
+/// single-plane, non-2x1 formats where one has `block == 4` and the other has
+/// `block == 1` with identical bytes per block/element (8B or 16B).
+#[cfg(windows)]
+fn is_raw_bc_pair(a: u32, b: u32) -> bool {
+    if matches!(a, 68 | 69)
+        || matches!(b, 68 | 69)
+        || crate::device::planes(a) != Some(1)
+        || crate::device::planes(b) != Some(1)
+    {
+        return false;
+    }
+    match (crate::resource::element(a), crate::resource::element(b)) {
+        (Some((ba, 1)), Some((bb, 4))) | (Some((ba, 4)), Some((bb, 1))) => ba == bb,
+        _ => false,
+    }
+}
+
 /// How to copy `from` into a placed twin of host format `twin` (#452,
 /// #3901). D3D12 refuses a copy between formats of two families, block
 /// formats included (BC3_UNORM_SRGB into BC7_UNORM_SRGB: the list's Close
@@ -1533,8 +1589,10 @@ enum TwinPlan {
 /// lies over the destination's memory on the console and the bytes are the
 /// same. A copy through a buffer is allowed when each half names its own
 /// texture's format, as is one from a buffer tagged with the twin's format.
-/// `from_desc` is the source texture's (none for a buffer source). Formats
-/// whose elements differ in size are copied as before.
+/// `from_desc` is the source texture's (none for a buffer source).
+/// Uncompressed <-> BC pairs of identical block/element byte size are kept
+/// direct (1 uncompressed texel = 1 4x4 BC block); other cross-family
+/// incompatible pairs return [`TwinPlan::Left`] rather than poisoning Close.
 #[cfg(windows)]
 fn twin_plan(
     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
@@ -1543,6 +1601,7 @@ fn twin_plan(
     from_desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>,
 ) -> TwinPlan {
     use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     let buffer = from.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     let format = match (buffer, from_desc) {
         // SAFETY: a footprint location holds a footprint.
@@ -1552,26 +1611,41 @@ fn twin_plan(
     };
     let (a, b) = (format.0 as u32, twin.0 as u32);
     use crate::resource::{element, family};
-    // Depth with stencil (two planes) and the 2x1-block formats: their
-    // footprints are not laid out by `element`; as before.
-    let planar = |f: u32| matches!(f, 19..=22 | 44..=47 | 68 | 69 | 118..=120);
-    if a == b || family(a) == family(b) || element(a).is_none() || element(a) != element(b) || planar(a) || planar(b) {
+    if a == b || family(a) == family(b) || is_raw_bc_pair(a, b) {
         return TwinPlan::Direct;
     }
-    if buffer {
-        return TwinPlan::Retag(twin);
+    // Depth with stencil (two planes), 2x1-block formats, and mismatched
+    // element sizes across different format families cannot be copied directly
+    // or bounced through a footprint buffer (`0x80070057`).
+    let planar = |f: u32| {
+        matches!(f, 19..=22 | 44..=47 | 68 | 69 | 118..=120)
+            || crate::device::planes(f) != Some(1)
+    };
+    if element(a).is_none() || element(a) != element(b) || planar(a) || planar(b) {
+        return TwinPlan::Left;
     }
-    let Some(desc) = from_desc else { return TwinPlan::Direct };
+    let fp_twin = DXGI_FORMAT(match b {
+        40 => 41,
+        55 => 56,
+        other => other,
+    } as i32);
+    if buffer {
+        return TwinPlan::Retag(fp_twin);
+    }
+    let Some(desc) = from_desc else { return TwinPlan::Left };
+    if desc.SampleDesc.Count != 1 {
+        return TwinPlan::Left;
+    }
     // SAFETY: a texture location holds a subresource index.
     let sub = unsafe { from.Anonymous.SubresourceIndex };
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut bytes = 0;
     // SAFETY: plain query for one subresource.
     unsafe { device.GetCopyableFootprints(desc, sub, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes)) };
-    if bytes == 0 || bytes == u64::MAX {
+    if bytes == 0 || bytes == u64::MAX || footprint.Footprint.RowPitch == 0 {
         return TwinPlan::Left;
     }
-    TwinPlan::Through { footprint, bytes, twin }
+    TwinPlan::Through { footprint, bytes, twin: fp_twin }
 }
 
 /// Records the copy of `from` (`region` of it, or all) into twin `to` at
@@ -1691,6 +1765,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        if !crate::texture::host_wrote(dst as usize)
+            && crate::resource::made_copy(dst).is_some_and(|c| c.base > 0)
+        {
+            crate::resource::want_level(dst, 0);
+        }
+        if !crate::texture::host_wrote(src as usize)
+            && crate::resource::made_copy(src).is_some_and(|c| c.base > 0)
+        {
+            crate::resource::want_level(src, 0);
+        }
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1717,12 +1801,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
-            // A destination made level by level gets its levels' memory
-            // ahead of this list (`crate::tiles`).
-            crate::texture::card_writes(list, dst, to, None);
-            crate::texture::host_written(dst);
-            crate::texture::host_write_listed(list, dst);
             if same {
+                crate::texture::card_writes(list, dst, to, None);
+                crate::texture::host_written(dst);
+                crate::texture::host_write_listed(list, dst);
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
@@ -1734,12 +1816,30 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
-            ensure_state(list, dst, COPY_DEST);
+            // SAFETY: live host textures.
+            let (to_desc, from_desc) = unsafe { (to.GetDesc(), from.GetDesc()) };
+            let copyable_whole = to_desc.Dimension == from_desc.Dimension
+                && (to_desc.Width, to_desc.Height, to_desc.DepthOrArraySize, to_desc.MipLevels)
+                    == (from_desc.Width, from_desc.Height, from_desc.DepthOrArraySize, from_desc.MipLevels)
+                && (to_desc.SampleDesc.Count, to_desc.SampleDesc.Quality)
+                    == (from_desc.SampleDesc.Count, from_desc.SampleDesc.Quality)
+                && crate::resource::family(to_desc.Format.0 as u32)
+                    == crate::resource::family(from_desc.Format.0 as u32);
             ensure_state(list, src, COPY_SOURCE);
-            #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            { let _m = crate::marks::copy(&*list.list, "title: copy resource"); unsafe { list.list.CopyResource(to, from) }; }
+            if copyable_whole {
+                // A destination made level by level gets its levels' memory
+                // ahead of this list (`crate::tiles`).
+                crate::texture::card_writes(list, dst, to, None);
+                crate::texture::host_written(dst);
+                crate::texture::host_write_listed(list, dst);
+                ensure_state(list, dst, COPY_DEST);
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+                // SAFETY: an open list and live textures of compatible layout and format family.
+                { let _m = crate::marks::copy(&*list.list, "title: copy resource"); unsafe { list.list.CopyResource(to, from) }; }
+            } else {
+                crate::resource::twin_copy_left_out(dst, u32::MAX, "whole copy, mismatched host layout");
+            }
             // As for a region copy (`crate::resource::placed_twins`).
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
                 // A whole copy only into a twin of as many levels and a format
@@ -1749,7 +1849,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                     let (a, b) = unsafe {
                         (std::ptr::from_ref(&a).cast::<[u32; 14]>().read_unaligned(), std::ptr::from_ref(&b).cast::<[u32; 14]>().read_unaligned())
                     };
-                    a[7] >> 16 == twin_levels
+                    crate::resource::words_mip_count(&a) == twin_levels
                         && crate::resource::family(crate::resource::pc_format(a[8])) == crate::resource::family(crate::resource::pc_format(b[8]))
                 });
                 if !same {
@@ -1759,6 +1859,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                     crate::resource::want_level(twin, 0);
                 }
                 let Some(other) = crate::resource::host_resource(twin) else { continue };
+                if windows::core::Interface::as_raw(other) == windows::core::Interface::as_raw(from) {
+                    continue;
+                }
                 // A whole copy only between host textures laid out alike (the
                 // twin's and the source's, the copy's two ends). Either may
                 // begin at a later level than the title's (held levels), and
@@ -1768,8 +1871,18 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 // (`crate::resource::whole_copy_pairs`), and the twin is
                 // not left as it was.
                 // SAFETY: live textures.
-                let (a, b) = unsafe { (from.GetDesc(), other.GetDesc()) };
-                let alike = (a.Width, a.Height, a.DepthOrArraySize, a.MipLevels) == (b.Width, b.Height, b.DepthOrArraySize, b.MipLevels);
+                let b = unsafe { other.GetDesc() };
+                if b.Dimension != from_desc.Dimension
+                    || (from_desc.SampleDesc.Count, from_desc.SampleDesc.Quality)
+                        != (b.SampleDesc.Count, b.SampleDesc.Quality)
+                    || crate::resource::family(from_desc.Format.0 as u32)
+                        != crate::resource::family(b.Format.0 as u32)
+                {
+                    crate::resource::twin_copy_left_out(twin, u32::MAX, "whole copy, other layout");
+                    continue;
+                }
+                let alike = (from_desc.Width, from_desc.Height, from_desc.DepthOrArraySize, from_desc.MipLevels)
+                    == (b.Width, b.Height, b.DepthOrArraySize, b.MipLevels);
                 let pairs = if alike { Vec::new() } else { crate::resource::whole_copy_pairs(twin, other, src, from) };
                 if !alike && pairs.is_empty() {
                     crate::resource::twin_copy_left_out(twin, u32::MAX, "whole copy, no level held alike");
@@ -1825,6 +1938,398 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+/// Resolves title texture `res` and subresource `sub` to its host resource and
+/// valid host subresource index, translating held-level (`base > 0`) indices
+/// via [`crate::resource::host_target`] so out-of-range or shrunk-mip copies
+/// never poison the command list (`Close` -> `0x80070057`).
+#[cfg(windows)]
+fn resolve_texture_sub(
+    res: This,
+    sub: u32,
+) -> Option<(&'static windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let texture = crate::resource::host_resource(res)?;
+    if let Some(copy) = crate::resource::made_copy(res)
+        && copy.base > 0
+    {
+        return crate::resource::host_target(res, sub);
+    }
+    // SAFETY: a live texture.
+    let d = unsafe { texture.GetDesc() };
+    let levels = u32::from(d.MipLevels).max(1);
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize).max(1)
+    };
+    let planes = crate::device::planes(d.Format.0 as u32)?;
+    (sub < levels.saturating_mul(slices).saturating_mul(planes)).then_some((texture, sub))
+}
+
+/// Texel block alignment `(block_width, block_height)` for D3D12 copy region
+/// validation (4x4 for BC formats, 2x1 for packed RGBG/GRGB, 1x1 otherwise).
+#[cfg(windows)]
+fn format_block_align(fmt: u32) -> (u32, u32) {
+    if matches!(fmt, 68 | 69) {
+        (2, 1)
+    } else if let Some((_, b)) = crate::resource::element(fmt)
+        && b > 1
+    {
+        (b as u32, b as u32)
+    } else {
+        (1, 1)
+    }
+}
+
+/// Validates a texture-to-texture `CopyTextureRegion` geometry, dimension,
+/// multisample match, block alignment, and destination bounds before recording
+/// so invalid regions cannot poison the command list (`Close` -> `0x80070057`).
+/// Explicitly allows D3D12 uncompressed <-> BC pairs (1 uncompressed texel =
+/// 1 4x4 BC block). Returns the effective source copied extent `(width, height,
+/// depth)` on success.
+#[cfg(windows)]
+fn validate_tex_copy_region(
+    dst_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_sub: u32,
+    (x, y, z): (u32, u32, u32),
+    src_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src_sub: u32,
+    host_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) -> Option<(u32, u32, u32)> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
+    if dst_desc.Dimension != src_desc.Dimension
+        || (dst_desc.SampleDesc.Count, dst_desc.SampleDesc.Quality)
+            != (src_desc.SampleDesc.Count, src_desc.SampleDesc.Quality)
+    {
+        return None;
+    }
+    let (src_fmt, dst_fmt) = (src_desc.Format.0 as u32, dst_desc.Format.0 as u32);
+    let (bx_s, by_s) = format_block_align(src_fmt);
+    let (bx_d, by_d) = format_block_align(dst_fmt);
+    let raw_bc = (bx_s, by_s) != (bx_d, by_d) && is_raw_bc_pair(src_fmt, dst_fmt);
+    if (bx_s, by_s) != (bx_d, by_d) && !raw_bc {
+        return None;
+    }
+    let is_3d = src_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let src_mip = src_sub % u32::from(src_desc.MipLevels).max(1);
+    let dst_mip = dst_sub % u32::from(dst_desc.MipLevels).max(1);
+    let sw = u32::try_from((src_desc.Width >> src_mip.min(63)).max(1)).ok()?;
+    let sh = (src_desc.Height >> src_mip.min(31)).max(1);
+    let sd = if is_3d {
+        (u32::from(src_desc.DepthOrArraySize) >> src_mip.min(31)).max(1)
+    } else {
+        1
+    };
+    let dw = u32::try_from((dst_desc.Width >> dst_mip.min(63)).max(1)).ok()?;
+    let dh = (dst_desc.Height >> dst_mip.min(31)).max(1);
+    let dd = if is_3d {
+        (u32::from(dst_desc.DepthOrArraySize) >> dst_mip.min(31)).max(1)
+    } else {
+        1
+    };
+    if src_desc.SampleDesc.Count > 1 {
+        if raw_bc || host_box.is_some() || x != 0 || y != 0 || z != 0 || (sw, sh, sd) != (dw, dh, dd) {
+            return None;
+        }
+        return Some((sw, sh, sd));
+    }
+    let (sw_a, sh_a) = (sw.checked_next_multiple_of(bx_s)?, sh.checked_next_multiple_of(by_s)?);
+    let (dw_a, dh_a) = (dw.checked_next_multiple_of(bx_d)?, dh.checked_next_multiple_of(by_d)?);
+    let (cw, ch, cd) = match host_box {
+        Some(ptr) => {
+            // SAFETY: caller validated non-null box pointer.
+            let b = unsafe { *ptr };
+            if b.left >= b.right
+                || b.top >= b.bottom
+                || b.front >= b.back
+                || !b.left.is_multiple_of(bx_s)
+                || (!b.right.is_multiple_of(bx_s) && b.right != sw)
+                || !b.top.is_multiple_of(by_s)
+                || (!b.bottom.is_multiple_of(by_s) && b.bottom != sh)
+                || b.right > sw_a
+                || b.bottom > sh_a
+                || b.back > sd
+            {
+                return None;
+            }
+            (b.right - b.left, b.bottom - b.top, b.back - b.front)
+        }
+        None => (sw, sh, sd),
+    };
+    let (dst_cw, dst_ch) = if !raw_bc {
+        (cw, ch)
+    } else if bx_s == 1 && by_s == 1 && bx_d == 4 && by_d == 4 {
+        // Uncompressed texture -> BC texture: 1 source texel = 1 4x4 BC block.
+        let dw_blocks = dw.div_ceil(4);
+        let dh_blocks = dh.div_ceil(4);
+        if !x.is_multiple_of(4)
+            || !y.is_multiple_of(4)
+            || (x / 4).checked_add(cw).is_none_or(|e| e > dw_blocks)
+            || (y / 4).checked_add(ch).is_none_or(|e| e > dh_blocks)
+        {
+            return None;
+        }
+        (cw.checked_mul(4)?, ch.checked_mul(4)?)
+    } else if bx_s == 4 && by_s == 4 && bx_d == 1 && by_d == 1 {
+        // BC texture -> uncompressed texture: 1 4x4 BC block = 1 destination texel.
+        (cw.div_ceil(4), ch.div_ceil(4))
+    } else {
+        return None;
+    };
+    if !x.is_multiple_of(bx_d)
+        || !y.is_multiple_of(by_d)
+        || x.checked_add(dst_cw).is_none_or(|e| e > dw_a)
+        || y.checked_add(dst_ch).is_none_or(|e| e > dh_a)
+        || z.checked_add(cd).is_none_or(|e| e > dd)
+    {
+        return None;
+    }
+    if dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && (y != 0 || z != 0 || dst_ch != 1 || cd != 1) {
+        return None;
+    }
+    if dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && (z != 0 || cd != 1) {
+        return None;
+    }
+    Some((cw, ch, cd))
+}
+
+/// Validates a footprint-to-texture `CopyTextureRegion` against `dst_desc` and
+/// returns the compatible host DXGI format to write into `PlacedFootprint::format`.
+/// Preserves D3D12-permitted uncompressed <-> BC footprint copies unchanged (no
+/// retag), validating footprint dimensions against `dw.div_ceil(4)` /
+/// `dh.div_ceil(4)` for raw-to-BC copies.
+#[cfg(windows)]
+fn validate_footprint_copy(
+    dst_desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_sub: u32,
+    (x, y, z): (u32, u32, u32),
+    fp: &crate::resource::PlacedFootprint,
+    host_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) -> Option<u32> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
+    if dst_desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let dst_fmt = dst_desc.Format.0 as u32;
+    let fp_fmt = crate::resource::pc_format(fp.format);
+    let host_fmt = if crate::resource::family(fp_fmt) == crate::resource::family(dst_fmt) {
+        fp_fmt
+    } else if is_raw_bc_pair(fp_fmt, dst_fmt) {
+        // D3D12 allows uncompressed 64-bit/128-bit <-> BC copies directly with
+        // the footprint format kept unchanged (1 uncompressed texel = 1 4x4 BC block).
+        fp_fmt
+    } else if !matches!(fp_fmt, 68 | 69)
+        && !matches!(dst_fmt, 68 | 69)
+        && crate::device::planes(fp_fmt) == Some(1)
+        && crate::device::planes(dst_fmt) == Some(1)
+        && crate::resource::element(fp_fmt).is_some()
+        && crate::resource::element(fp_fmt) == crate::resource::element(dst_fmt)
+    {
+        // D3D12 placed footprints prefer color/typeless formats over D32_FLOAT/D16_UNORM.
+        match dst_fmt {
+            40 => 41,
+            55 => 56,
+            other => other,
+        }
+    } else {
+        return None;
+    };
+    let (fp_bx, fp_by) = format_block_align(host_fmt);
+    let (dst_bx, dst_by) = format_block_align(dst_fmt);
+    let (elem_bytes, _) = crate::resource::element(host_fmt)?;
+    let row_elem_bytes = match host_fmt {
+        68 | 69 | 21 => 4u64,
+        22 | 47 => 1u64,
+        _ => elem_bytes,
+    };
+    if fp.width == 0
+        || fp.height == 0
+        || fp.depth == 0
+        || fp.row_pitch == 0
+        || !fp.row_pitch.is_multiple_of(256)
+        || !fp.width.is_multiple_of(fp_bx)
+        || !fp.height.is_multiple_of(fp_by)
+        || u64::from(fp.width / fp_bx)
+            .checked_mul(row_elem_bytes)
+            .is_none_or(|b| b > u64::from(fp.row_pitch))
+    {
+        return None;
+    }
+    let is_3d = dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let dst_mip = dst_sub % u32::from(dst_desc.MipLevels).max(1);
+    let dw = u32::try_from((dst_desc.Width >> dst_mip.min(63)).max(1)).ok()?;
+    let dh = (dst_desc.Height >> dst_mip.min(31)).max(1);
+    let dd = if is_3d {
+        (u32::from(dst_desc.DepthOrArraySize) >> dst_mip.min(31)).max(1)
+    } else {
+        1
+    };
+    let (cw, ch, cd) = match host_box {
+        Some(ptr) => {
+            // SAFETY: caller validated non-null box pointer.
+            let b = unsafe { *ptr };
+            if b.left >= b.right
+                || b.top >= b.bottom
+                || b.front >= b.back
+                || !b.left.is_multiple_of(fp_bx)
+                || !b.right.is_multiple_of(fp_bx)
+                || !b.top.is_multiple_of(fp_by)
+                || !b.bottom.is_multiple_of(fp_by)
+                || b.right > fp.width
+                || b.bottom > fp.height
+                || b.back > fp.depth
+            {
+                return None;
+            }
+            (b.right - b.left, b.bottom - b.top, b.back - b.front)
+        }
+        None => (fp.width, fp.height, fp.depth),
+    };
+    let (dst_cw, dst_ch, dw_a, dh_a) = if (fp_bx, fp_by) == (dst_bx, dst_by) {
+        (cw, ch, dw.checked_next_multiple_of(dst_bx)?, dh.checked_next_multiple_of(dst_by)?)
+    } else if fp_bx == 1 && fp_by == 1 && dst_bx == 4 && dst_by == 4 {
+        // Uncompressed footprint -> BC texture: 1 footprint texel = 1 4x4 BC block.
+        let dw_blocks = dw.div_ceil(4);
+        let dh_blocks = dh.div_ceil(4);
+        if !x.is_multiple_of(4)
+            || !y.is_multiple_of(4)
+            || (x / 4).checked_add(cw).is_none_or(|e| e > dw_blocks)
+            || (y / 4).checked_add(ch).is_none_or(|e| e > dh_blocks)
+            || z.checked_add(cd).is_none_or(|e| e > dd)
+        {
+            return None;
+        }
+        (cw.checked_mul(4)?, ch.checked_mul(4)?, dw.checked_next_multiple_of(4)?, dh.checked_next_multiple_of(4)?)
+    } else if fp_bx == 4 && fp_by == 4 && dst_bx == 1 && dst_by == 1 {
+        // BC footprint -> uncompressed texture: 1 4x4 BC block = 1 destination texel.
+        (cw / 4, ch / 4, dw, dh)
+    } else {
+        return None;
+    };
+    if !x.is_multiple_of(dst_bx)
+        || !y.is_multiple_of(dst_by)
+        || x.checked_add(dst_cw).is_none_or(|e| e > dw_a)
+        || y.checked_add(dst_ch).is_none_or(|e| e > dh_a)
+        || z.checked_add(cd).is_none_or(|e| e > dd)
+    {
+        return None;
+    }
+    if dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && (y != 0 || z != 0 || dst_ch != 1 || cd != 1) {
+        return None;
+    }
+    if dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && (z != 0 || cd != 1) {
+        return None;
+    }
+    Some(host_fmt)
+}
+
+/// Copies a texture subresource (or `source_box` region) between two host
+/// textures of different format families (e.g. BC3 -> BC7) by bouncing raw
+/// blocks through a pooled scratch buffer (`list.copy_scratch`). Returns
+/// `false` if the copy geometry or formats are incompatible.
+#[cfg(windows)]
+fn copy_texture_region_bounce(
+    list: &crate::host::HostList,
+    dst_tex: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    dst_sub: u32,
+    (x, y, z): (u32, u32, u32),
+    src_tex: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    src_sub: u32,
+    host_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    // SAFETY: live textures.
+    let (dst_desc, src_desc) = unsafe { (dst_tex.GetDesc(), src_tex.GetDesc()) };
+    let (dst_fmt, src_fmt) = (dst_desc.Format.0 as u32, src_desc.Format.0 as u32);
+    if dst_desc.SampleDesc.Count != 1
+        || src_desc.SampleDesc.Count != 1
+        || matches!(dst_fmt, 68 | 69)
+        || matches!(src_fmt, 68 | 69)
+        || crate::device::planes(dst_fmt) != Some(1)
+        || crate::device::planes(src_fmt) != Some(1)
+    {
+        return false;
+    }
+    let Some((elem_bytes, elem_block)) = crate::resource::element(src_fmt) else {
+        return false;
+    };
+    if crate::resource::element(dst_fmt) != Some((elem_bytes, elem_block)) {
+        return false;
+    }
+    let Some((cw, ch, cd)) = validate_tex_copy_region(&dst_desc, dst_sub, (x, y, z), &src_desc, src_sub, host_box) else {
+        return false;
+    };
+    let temp_desc = |format| D3D12_RESOURCE_DESC {
+        Dimension: dst_desc.Dimension,
+        Alignment: 0,
+        Width: u64::from(cw),
+        Height: ch,
+        DepthOrArraySize: cd as u16,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let (td_src, td_dst) = (temp_desc(src_desc.Format), temp_desc(dst_desc.Format));
+    let (mut fp_src, mut fp_dst) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
+    let (mut rows_src, mut total_src) = (0u32, 0u64);
+    let (mut rows_dst, mut total_dst) = (0u32, 0u64);
+    // SAFETY: plain footprint queries on 1-mip descriptions.
+    unsafe {
+        host.device.GetCopyableFootprints(&td_src, 0, 1, 0, Some(&mut fp_src), Some(&mut rows_src), None, Some(&mut total_src));
+        host.device.GetCopyableFootprints(&td_dst, 0, 1, 0, Some(&mut fp_dst), Some(&mut rows_dst), None, Some(&mut total_dst));
+    }
+    let (fa, fb) = (fp_src.Footprint, fp_dst.Footprint);
+    if total_src == u64::MAX
+        || total_dst == u64::MAX
+        || rows_src == 0
+        || rows_src != rows_dst
+        || fa.RowPitch == 0
+        || (fa.Width, fa.Height, fa.Depth, fa.RowPitch) != (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+    {
+        return false;
+    }
+    let bytes = total_src.max(total_dst).max(512);
+    let Some(bounce) = list.copy_scratch(bytes) else {
+        return false;
+    };
+    let loc = |r: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, any: D3D12_TEXTURE_COPY_LOCATION_0| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed COM pointer; never released by this temporary struct.
+        pResource: unsafe { std::mem::transmute_copy(r) },
+        Type: kind,
+        Anonymous: any,
+    };
+    // SAFETY: open list; live src/dst in COPY_SOURCE/COPY_DEST; pooled bounce in COMMON.
+    unsafe {
+        let to_buf = loc(&bounce, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp_src });
+        let from_tex = loc(src_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: src_sub });
+        list.list.CopyTextureRegion(&to_buf, 0, 0, 0, &from_tex, host_box);
+        crate::barstat::rb(
+            &list.list,
+            &[crate::host::transition(&bounce, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)],
+        );
+        let to_tex = loc(dst_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: dst_sub });
+        let from_buf = loc(&bounce, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp_dst });
+        list.list.CopyTextureRegion(&to_tex, x, y, z, &from_buf, None);
+        crate::barstat::rb(
+            &list.list,
+            &[crate::host::transition(&bounce, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)],
+        );
+    }
+    true
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1854,7 +2359,7 @@ extern "system" fn copy_texture_region(
         };
         #[cfg(feature = "diagnostics")]
         let mut laps = CopyLaps::new();
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        if crate::resource::host_resource(dst.resource).is_none() {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1892,13 +2397,26 @@ extern "system" fn copy_texture_region(
                 );
             }
             return;
-        };
+        }
         if unlike(dst.resource, src.resource) {
             return;
         }
+        if dst.kind == FOOTPRINT {
+            return;
+        }
+        if !crate::texture::host_wrote(dst.resource as usize)
+            && crate::resource::made_copy(dst.resource).is_some_and(|c| c.base > 0)
+        {
+            crate::resource::want_level(dst.resource, 0);
+        }
+        let Some((to, dst_host_sub)) = resolve_texture_sub(dst.resource, dst.footprint.offset as u32) else {
+            crate::resource::twin_copy_left_out(dst.resource, dst.footprint.offset as u32, "dst level not held");
+            return;
+        };
         let mut from = src;
         // The source's host texture, as recorded below (twins read its description).
         let mut source_texture = None;
+        let mut src_host_sub: u32 = 0;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
         let _upload; // keeps the source alive while this call records it
@@ -1934,10 +2452,12 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
+            let Some((texture, host_sub)) = resolve_texture_sub(src.resource, src.footprint.offset as u32) else {
+                crate::resource::twin_copy_left_out(src.resource, src.footprint.offset as u32, "src level not held");
                 return;
             };
             source_texture = Some(texture);
+            src_host_sub = host_sub;
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
@@ -1945,7 +2465,7 @@ extern "system" fn copy_texture_region(
             same = texture.as_raw() == to.as_raw()
                 && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+                && src_host_sub == dst_host_sub;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1954,6 +2474,7 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, src.resource, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
+            from.footprint.offset = u64::from(src_host_sub);
         }
         #[cfg(feature = "diagnostics")]
         laps.lap(1);
@@ -2011,18 +2532,21 @@ extern "system" fn copy_texture_region(
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        to_location.footprint.offset = u64::from(dst_host_sub);
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+        // SAFETY: live host texture.
+        let to_desc = unsafe { to.GetDesc() };
         #[cfg(feature = "diagnostics")]
         {
             let text = || {
-                // SAFETY: a live texture; the box is the title's or null.
-                let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
+                // SAFETY: the box is the title's or null.
+                let b = unsafe { host_box.map(|b| *b) };
                 format!(
                     "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
                     dst.resource,
-                    d.Width,
-                    d.Height,
-                    d.Format.0,
+                    to_desc.Width,
+                    to_desc.Height,
+                    to_desc.Format.0,
                     dst.kind,
                     src.resource,
                     src.kind,
@@ -2036,24 +2560,61 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
-        // SAFETY: an open list; both locations in the host's layout, naming
-        // live resources; the box is the title's (same layout).
-        unsafe {
-            list.list.CopyTextureRegion(
-                (&raw const to_location).cast(),
-                x,
-                y,
-                z,
-                (&raw const from).cast(),
-                host_box,
-            )
-        };
+        if let Some(src_tex) = source_texture {
+            // SAFETY: live source texture.
+            let src_desc = unsafe { src_tex.GetDesc() };
+            let (src_fmt, to_fmt) = (src_desc.Format.0 as u32, to_desc.Format.0 as u32);
+            if crate::resource::family(src_fmt) == crate::resource::family(to_fmt)
+                || is_raw_bc_pair(src_fmt, to_fmt)
+            {
+                if validate_tex_copy_region(&to_desc, dst_host_sub, (x, y, z), &src_desc, src_host_sub, host_box).is_some() {
+                    // SAFETY: an open list; validated layout, bounds, alignment, and compatible format family (or raw<->BC pair).
+                    unsafe {
+                        list.list.CopyTextureRegion(
+                            (&raw const to_location).cast(),
+                            x,
+                            y,
+                            z,
+                            (&raw const from).cast(),
+                            host_box,
+                        )
+                    };
+                } else {
+                    crate::resource::twin_copy_left_out(dst.resource, dst_host_sub, "same-family main copy geometry invalid");
+                }
+            } else if !copy_texture_region_bounce(list, to, dst_host_sub, (x, y, z), src_tex, src_host_sub, host_box) {
+                crate::resource::twin_copy_left_out(dst.resource, dst_host_sub, "cross-family main copy skipped");
+            }
+        } else if let Some(host_fmt) = validate_footprint_copy(&to_desc, dst_host_sub, (x, y, z), &from.footprint, host_box) {
+            let mut main_from = from;
+            main_from.footprint.format = host_fmt;
+            // SAFETY: an open list; validated footprint geometry, alignment, and format compatibility.
+            unsafe {
+                list.list.CopyTextureRegion(
+                    (&raw const to_location).cast(),
+                    x,
+                    y,
+                    z,
+                    (&raw const main_from).cast(),
+                    host_box,
+                )
+            };
+        } else {
+            crate::resource::twin_copy_left_out(dst.resource, dst_host_sub, "incompatible footprint copy");
+        }
         // Views placed over the destination before this copy have resources
         // of their own (`crate::resource::placed_twins`): they get the copy too.
-        let dst_levels = crate::resource::texture_memory(dst.resource).map_or(1, |(_, d)| {
-            // SAFETY: 56 bytes in the description's layout.
-            (unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() }[7] >> 16).max(1)
-        });
+        let dst_levels = crate::resource::texture_memory(dst.resource)
+            .map(|(_, d)| {
+                // SAFETY: 56 bytes in the description's layout.
+                let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
+                crate::resource::words_mip_count(&words)
+            })
+            .filter(|&m| m > 0)
+            .unwrap_or_else(|| {
+                let base = crate::resource::made_copy(dst.resource).map_or(0, |c| c.base);
+                u32::from(to_desc.MipLevels).saturating_add(base).max(1)
+            });
         for (twin, twin_levels) in crate::resource::placed_twins(dst.resource) {
             // The same level and layer in the twin, which may have fewer levels.
             let sub = dst.footprint.offset as u32;
@@ -2078,69 +2639,126 @@ extern "system" fn copy_texture_region(
                 crate::resource::twin_copy_left_out(twin, twin_sub, "level not held");
                 continue;
             };
+            if source_texture.is_some_and(|s| s.as_raw() == other.as_raw() && src_host_sub == host_sub) {
+                continue;
+            }
             // A twin of another format family than the source: through a
             // buffer, or the title's buffer retagged (`twin_plan`). Left out
             // when no buffer is had (the copy as it is would fail the list).
             let Some(host) = crate::host::host() else { continue };
             // SAFETY: a live texture.
-            let twin_format = unsafe { other.GetDesc() }.Format;
-            // SAFETY: a live texture (the one `from` names).
-            let from_desc = source_texture.map(|t| unsafe { t.GetDesc() });
-            // SAFETY: a bitwise copy of the host layout (asserted above); it
-            // holds no reference of its own (`ManuallyDrop`).
-            let from_location: D3D12_TEXTURE_COPY_LOCATION = unsafe { std::ptr::read((&raw const from).cast()) };
-            let plan = twin_plan(&host.device, twin_format, &from_location, from_desc.as_ref());
-            let middle = match plan {
-                TwinPlan::Through { bytes, .. } => match list.copy_scratch(bytes) {
-                    Some(buffer) => Some(buffer),
-                    None => {
-                        crate::resource::twin_copy_left_out(twin, twin_sub, "no buffer for a copy across format families");
-                        continue;
-                    }
-                },
-                TwinPlan::Left => {
-                    crate::resource::twin_copy_left_out(twin, twin_sub, "across format families, no layout for a buffer");
+            let other_desc = unsafe { other.GetDesc() };
+            let twin_format = other_desc.Format;
+            if let Some(src_tex) = source_texture {
+                // SAFETY: a live texture (the one `from` names).
+                let src_desc = unsafe { src_tex.GetDesc() };
+                if validate_tex_copy_region(&other_desc, host_sub, (x, y, z), &src_desc, src_host_sub, host_box).is_none() {
+                    crate::resource::twin_copy_left_out(twin, twin_sub, "twin copy geometry invalid");
                     continue;
                 }
-                _ => None,
-            };
-            if !matches!(plan, TwinPlan::Direct) {
-                let n = TWIN_ACROSS[usize::from(matches!(plan, TwinPlan::Retag(_)))].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if n.is_power_of_two() {
-                    tracing::info!(
-                        copies = n,
-                        // SAFETY: a footprint location (no description) holds a footprint.
-                        source = from_desc.map_or_else(|| unsafe { from_location.Anonymous.PlacedFootprint.Footprint.Format.0 as u32 }, |d| d.Format.0 as u32),
-                        twin = twin_format.0 as u32,
-                        through_a_buffer = middle.is_some(),
-                        "a copy into a placed twin of another format family (#452)"
-                    );
+                // SAFETY: a bitwise copy of the host layout (asserted above); it
+                // holds no reference of its own (`ManuallyDrop`).
+                let from_location: D3D12_TEXTURE_COPY_LOCATION = unsafe { std::ptr::read((&raw const from).cast()) };
+                let plan = twin_plan(&host.device, twin_format, &from_location, Some(&src_desc));
+                let middle = match plan {
+                    TwinPlan::Through { bytes, .. } => match list.copy_scratch(bytes.max(512)) {
+                        Some(buffer) => Some(buffer),
+                        None => {
+                            crate::resource::twin_copy_left_out(twin, twin_sub, "no buffer for a copy across format families");
+                            continue;
+                        }
+                    },
+                    TwinPlan::Left => {
+                        crate::resource::twin_copy_left_out(twin, twin_sub, "across format families, no layout for a buffer");
+                        continue;
+                    }
+                    _ => None,
+                };
+                if !matches!(plan, TwinPlan::Direct) {
+                    let n = TWIN_ACROSS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            copies = n,
+                            source = src_desc.Format.0 as u32,
+                            twin = twin_format.0 as u32,
+                            through_a_buffer = middle.is_some(),
+                            "a copy into a placed twin of another format family (#452)"
+                        );
+                    }
                 }
+                crate::texture::host_written_view(twin);
+                crate::texture::host_write_listed(list, twin);
+                ensure_state(list, twin, COPY_DEST);
+                let mut location = dst;
+                location.resource = other.as_raw().cast_const().cast();
+                location.footprint.offset = u64::from(host_sub);
+                // SAFETY: a bitwise copy of the host layout, as `from_location`.
+                let to_location: D3D12_TEXTURE_COPY_LOCATION = unsafe { std::ptr::read((&raw const location).cast()) };
+                // SAFETY: the open list; barriers on the list's own buffer.
+                let mut barrier = |b: &[_]| unsafe { crate::barstat::rb(&list.list, b) };
+                // SAFETY: as above; the twin is laid out as the destination, and
+                // the buffer is the list's until it has run.
+                unsafe {
+                    twin_record(
+                        &list.list,
+                        &mut barrier,
+                        &to_location,
+                        [x, y, z],
+                        &from_location,
+                        host_box,
+                        plan,
+                        middle.as_ref(),
+                    )
+                };
+            } else if let Some(host_fmt) = validate_footprint_copy(&other_desc, host_sub, (x, y, z), &from.footprint, host_box) {
+                let mut twin_from = from;
+                let pc_src_fmt = crate::resource::pc_format(from.footprint.format);
+                twin_from.footprint.format = pc_src_fmt;
+                // SAFETY: a bitwise copy of the host layout (asserted above); holds no COM ref.
+                let from_location: D3D12_TEXTURE_COPY_LOCATION = unsafe { std::ptr::read((&raw const twin_from).cast()) };
+                let plan = if host_fmt != pc_src_fmt {
+                    TwinPlan::Retag(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(host_fmt as i32))
+                } else {
+                    TwinPlan::Direct
+                };
+                if matches!(plan, TwinPlan::Retag(_)) {
+                    let n = TWIN_ACROSS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            copies = n,
+                            source = pc_src_fmt,
+                            twin = twin_format.0 as u32,
+                            through_a_buffer = false,
+                            "a copy into a placed twin of another format family (#452)"
+                        );
+                    }
+                }
+                crate::texture::host_written_view(twin);
+                crate::texture::host_write_listed(list, twin);
+                ensure_state(list, twin, COPY_DEST);
+                let mut location = dst;
+                location.resource = other.as_raw().cast_const().cast();
+                location.footprint.offset = u64::from(host_sub);
+                // SAFETY: a bitwise copy of the host layout, as `from_location`.
+                let to_location: D3D12_TEXTURE_COPY_LOCATION = unsafe { std::ptr::read((&raw const location).cast()) };
+                // SAFETY: the open list; barriers on the list's own buffer.
+                let mut barrier = |b: &[_]| unsafe { crate::barstat::rb(&list.list, b) };
+                // SAFETY: validated footprint format and geometry; live resources.
+                unsafe {
+                    twin_record(
+                        &list.list,
+                        &mut barrier,
+                        &to_location,
+                        [x, y, z],
+                        &from_location,
+                        host_box,
+                        plan,
+                        None,
+                    )
+                };
+            } else {
+                crate::resource::twin_copy_left_out(twin, twin_sub, "incompatible twin footprint copy");
             }
-            crate::texture::host_written_view(twin);
-            crate::texture::host_write_listed(list, twin);
-            ensure_state(list, twin, COPY_DEST);
-            let mut location = dst;
-            location.resource = other.as_raw().cast_const().cast();
-            location.footprint.offset = u64::from(host_sub);
-            // SAFETY: a bitwise copy of the host layout, as `from_location`.
-            let to_location: D3D12_TEXTURE_COPY_LOCATION = unsafe { std::ptr::read((&raw const location).cast()) };
-            // SAFETY: the open list; barriers on the list's own buffer.
-            let mut barrier = |b: &[_]| unsafe { crate::barstat::rb(&list.list, b) };
-            // SAFETY: as above; the twin is laid out as the destination, and
-            // the buffer is the list's until it has run.
-            unsafe {
-                twin_record(
-                    &list.list,
-                    &mut barrier,
-                    &to_location,
-                    [x, y, z],
-                    &from_location,
-                    host_box,
-                    plan,
-                    middle.as_ref(),
-                )
-            };
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -2176,7 +2794,8 @@ fn read_back(
         return Err("not a texture subresource into a placed footprint");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let (texture, host_sub) = resolve_texture_sub(src.resource, src.footprint.offset as u32)
+        .ok_or("no host texture or subresource not held")?;
     // SAFETY: the title supplies either no box or six coordinates in the D3D12 layout.
     let extent = if let Some(&[left, top, front, right, bottom, back]) = unsafe { source_box.as_ref() } {
         if right <= left || bottom <= top || back <= front { return Ok(()); }
@@ -2186,12 +2805,11 @@ fn read_back(
         // the destination footprint. The device also knows the plane's extent.
         let mut layout = windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0;
-        let sub = src.footprint.offset as u32;
         // SAFETY: a live source texture and output space for one footprint.
         let desc = unsafe { texture.GetDesc() };
-        unsafe { host.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut layout), None, None, Some(&mut total)) };
+        unsafe { host.device.GetCopyableFootprints(&desc, host_sub, 1, 0, Some(&mut layout), None, None, Some(&mut total)) };
         if total == u64::MAX || desc.MipLevels == 0 { return Err("invalid source subresource"); }
-        let level = sub % u32::from(desc.MipLevels);
+        let level = host_sub % u32::from(desc.MipLevels);
         let width = u32::try_from((desc.Width >> level).max(1)).map_err(|_| "source too wide")?;
         let height = (desc.Height >> level).max(1);
         [layout.Footprint.Width.min(width), layout.Footprint.Height.min(height), layout.Footprint.Depth]
@@ -2209,6 +2827,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(host_sub);
     let mut to = dst;
     to.resource = buffer.resource().as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -2257,20 +2876,45 @@ extern "system" fn resolve(
     with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     if let Some(list) = host_list(this)
-        && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+        && let (Some((to, dst_host_sub)), Some((from, src_host_sub))) = (
+            resolve_texture_sub(dst, dst_sub),
+            resolve_texture_sub(src, src_sub),
         )
     {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
+            D3D12_RESOLVE_MODE_AVERAGE, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            ID3D12GraphicsCommandList1,
         };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) {
+        if unlike(dst, src) || to.as_raw() == from.as_raw() {
+            return;
+        }
+        // SAFETY: live host textures.
+        let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        if a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || b.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || a.SampleDesc.Count != 1
+            || b.SampleDesc.Count < 2
+        {
+            return;
+        }
+        let raw_fmt = if crate::resource::stands_in(dst) {
+            a.Format.0 as u32
+        } else {
+            crate::resource::pc_format(format)
+        };
+        let is_typeless = raw_fmt == 0
+            || (crate::resource::family(raw_fmt) == raw_fmt
+                && crate::resource::family(raw_fmt.saturating_add(1)) == raw_fmt);
+        let fam_a = crate::resource::family(a.Format.0 as u32);
+        if is_typeless
+            || fam_a != crate::resource::family(b.Format.0 as u32)
+            || fam_a != crate::resource::family(raw_fmt)
+        {
             return;
         }
         // Depth textures shaders also write: what they wrote, first.
@@ -2283,31 +2927,34 @@ extern "system" fn resolve(
         crate::texture::host_written(dst);
         crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
+        list.note_op(|| format!("resolve {src:?} to {dst:?} format {raw_fmt}"));
+        let dst_mip = dst_host_sub % u32::from(a.MipLevels).max(1);
+        let src_mip = src_host_sub % u32::from(b.MipLevels).max(1);
+        let (dw, dh) = ((a.Width >> dst_mip.min(63)).max(1), (a.Height >> dst_mip.min(31)).max(1));
+        let (sw, sh) = ((b.Width >> src_mip.min(63)).max(1), (b.Height >> src_mip.min(31)).max(1));
+        let host_format = DXGI_FORMAT(raw_fmt as i32);
+        // SAFETY: an open list and validated MSAA -> single-sample 2D textures.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            if (dw, dh) == (sw, sh) {
                 list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
+                    .ResolveSubresource(to, dst_host_sub, from, src_host_sub, host_format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: dw.min(sw) as i32,
+                    bottom: dh.min(sh) as i32,
                 };
                 list1.ResolveSubresourceRegion(
                     to,
-                    dst_sub,
+                    dst_host_sub,
                     0,
                     0,
                     from,
-                    src_sub,
+                    src_host_sub,
                     Some(&rect),
-                    format,
+                    host_format,
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
             }
@@ -2379,23 +3026,20 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(Some(texture), record.desc().as_ref());
+        // SAFETY: live host texture.
+        if !unsafe { texture.GetDesc() }
+            .Flags
+            .contains(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        {
+            return;
+        }
         // A clear of every texel is the initialisation an aliased render
         // target needs after its tiles were another's: no discard.
         let whole = rects.is_none() && crate::alias_rt::whole_one_level(texture);
-        // SAFETY: an open list, a fresh view of a live texture.
+        crate::alias_rt::whole_init(whole, || ensure_state(list, record.resource, RENDER_TARGET));
+        let rtv = host.rtv(Some(texture), record.desc().as_ref());
+        // SAFETY: an open list, a fresh view of a live render target texture.
         unsafe {
-            if let Some((_, before)) =
-                crate::alias_rt::whole_init(whole, || list.transition(record.resource, RENDER_TARGET))
-            {
-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                crate::barstat::rb(&list.list, &[crate::host::transition(
-                    texture,
-                    State(before as i32),
-                    State(RENDER_TARGET as i32),
-                )]);
-            }
-            list.flush_activations();
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
         list.target_written(record.resource);
@@ -2441,6 +3085,13 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
+        // SAFETY: live host texture.
+        if !unsafe { texture.GetDesc() }
+            .Flags
+            .contains(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        {
+            return;
+        }
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
         list.twin_use(record.resource, false, true);
@@ -4123,16 +4774,22 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                 let target = crate::resource::twin_resource(b.resource)
                     .or_else(|| crate::resource::host_resource(b.resource));
                 if let Some(tex) = target {
-                    let raw = tex.as_raw().cast_const().cast();
-                    if !g.uavs.iter().any(|h| h.first == raw) {
-                        list.keep(tex);
-                        g.uavs.push(Barrier {
-                            kind: 2,
-                            flags: 0,
-                            first: raw,
-                            second: 0,
-                            last: 0,
-                        });
+                    // SAFETY: live host resource; D3D12 forbids named UAV barriers without the UAV flag.
+                    if unsafe { tex.GetDesc() }
+                        .Flags
+                        .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                    {
+                        let raw = tex.as_raw().cast_const().cast();
+                        if !g.uavs.iter().any(|h| h.first == raw) {
+                            list.keep(tex);
+                            g.uavs.push(Barrier {
+                                kind: 2,
+                                flags: 0,
+                                first: raw,
+                                second: 0,
+                                last: 0,
+                            });
+                        }
                     }
                 } else {
                     need_global_uav = true;
@@ -5304,6 +5961,531 @@ mod tests {
             assert_eq!(table.0[0x58 / 8], thin::clear_state as *const ());
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_to_bc_footprint_copy_keeps_format_and_validates_block_bounds() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_R32G32B32A32_TYPELESS,
+            DXGI_SAMPLE_DESC,
+        };
+        let tex_desc = |w: u64, h: u32, mips: u16, format| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let bc7 = tex_desc(16, 16, 5, DXGI_FORMAT_BC7_TYPELESS);
+        let bc1 = tex_desc(16, 16, 5, DXGI_FORMAT_BC1_TYPELESS);
+        let raw128 = tex_desc(4, 4, 1, DXGI_FORMAT_R32G32B32A32_TYPELESS);
+        let fp = |format, width, height| crate::resource::PlacedFootprint {
+            offset: 0,
+            format,
+            width,
+            height,
+            depth: 1,
+            row_pitch: 256,
+        };
+
+        // Raw 128-bit (R32G32B32A32_TYPELESS = 1) into 16x16 BC7 (4x4 blocks): kept unchanged (no retag).
+        assert_eq!(validate_footprint_copy(&bc7, 0, (0, 0, 0), &fp(1, 4, 4), None), Some(1));
+        assert_eq!(validate_footprint_copy(&bc7, 0, (4, 8, 0), &fp(1, 2, 2), None), Some(1));
+        // 2x2 mip 3 (1x1 block) accepts 1x1 raw footprint.
+        assert_eq!(validate_footprint_copy(&bc7, 3, (0, 0, 0), &fp(1, 1, 1), None), Some(1));
+        // Unaligned destination (x=2) or out-of-bounds (5x5 blocks in 4x4) rejected.
+        assert_eq!(validate_footprint_copy(&bc7, 0, (2, 0, 0), &fp(1, 1, 1), None), None);
+        assert_eq!(validate_footprint_copy(&bc7, 0, (0, 0, 0), &fp(1, 5, 4), None), None);
+        // 64-bit raw (R32G32_UINT = 17) matches 8-byte BC1, rejected for 16-byte BC7.
+        assert_eq!(validate_footprint_copy(&bc1, 0, (0, 0, 0), &fp(17, 4, 4), None), Some(17));
+        assert_eq!(validate_footprint_copy(&bc7, 0, (0, 0, 0), &fp(17, 4, 4), None), None);
+        // 2-plane R32G8X24_TYPELESS (19) is never treated as raw-to-BC.
+        assert_eq!(validate_footprint_copy(&bc1, 0, (0, 0, 0), &fp(19, 4, 4), None), None);
+        // BC-to-raw: 16x16 BC7_UNORM (98) footprint into 4x4 R32G32B32A32_TYPELESS texture.
+        assert_eq!(validate_footprint_copy(&raw128, 0, (0, 0, 0), &fp(98, 16, 16), None), Some(98));
+        assert_eq!(validate_footprint_copy(&raw128, 0, (0, 0, 0), &fp(98, 20, 16), None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cross_family_copy_texture_region_bounce_and_footprint_clean() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_BC7_UNORM};
+        use windows::core::{GUID, Interface};
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DEBUG") {
+            assert!(host.device.cast::<ID3D12InfoQueue>().is_ok(), "D3D12 debug info queue must be active");
+        }
+        let _ = host.log_messages();
+
+        let null = std::ptr::null();
+        let iid = |g: GUID| guid(g.data1, g.data2, g.data3, g.data4);
+        let mut allocator = null;
+        let mut list = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+
+        let make_tex = |w: u32, h: u32, format: u32, flags: u32| -> This {
+            let desc: [u32; 14] = [3, 0, 0, 0, w, 0, h, 1 | (1 << 16), format, 1, 0, 0, flags, 0];
+            let props = [1u32, 0, 0, 0, 0];
+            let mut out = null;
+            assert_eq!(
+                crate::resource::create_committed(
+                    null,
+                    props.as_ptr().cast(),
+                    0,
+                    desc.as_ptr().cast(),
+                    0,
+                    null.cast(),
+                    &iid(ID3D12Resource::IID),
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+
+        // 16x16 BC3_TYPELESS (76) and BC7_TYPELESS (97): different format families, same 16-byte 4x4 block.
+        let bc3 = make_tex(16, 16, 76, 0);
+        let bc7 = make_tex(16, 16, 97, 0);
+        let small = make_tex(8, 8, 97, 0);
+        let native = host_list(list).unwrap();
+
+        // Fill a 16x16 BC3 upload buffer (4 block rows * 256 byte pitch = 1024 bytes).
+        let (upload_buf, upload_ptr) = host.shared_buffer(1024).unwrap();
+        let mut expected_block = [0u8; 64];
+        for (i, b) in expected_block.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(0x21);
+        }
+        // SAFETY: 1024-byte mapped upload buffer.
+        unsafe {
+            for row in 0..4usize {
+                std::ptr::copy_nonoverlapping(
+                    expected_block.as_ptr(),
+                    upload_ptr.add(row * 256),
+                    64,
+                );
+            }
+        }
+        let bc3_host = crate::resource::host_resource(bc3).unwrap();
+        let bc7_host = crate::resource::host_resource(bc7).unwrap();
+        ensure_state(native, bc3, COPY_DEST);
+        // SAFETY: open list; upload into BC3_TYPELESS using concrete BC3_UNORM (77) footprint.
+        unsafe {
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(bc3_host),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload_buf),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT(77),
+                            Width: 16,
+                            Height: 16,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            native.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+        }
+        crate::texture::host_written(bc3);
+        crate::texture::host_write_listed(native, bc3);
+
+        // 1) Cross-family full-subresource texture-to-texture copy via copy_texture_region (BC3_TYPELESS -> BC7_TYPELESS).
+        let dst_loc = CopyLocation {
+            resource: bc7,
+            kind: 0,
+            footprint: crate::resource::PlacedFootprint { offset: 0, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        let src_loc = CopyLocation {
+            resource: bc3,
+            kind: 0,
+            footprint: crate::resource::PlacedFootprint { offset: 0, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        copy_texture_region(list, &dst_loc, 0, 0, 0, &src_loc, std::ptr::null());
+
+        // 2) Cross-family partial box copy (8x8 region at (4,4) -> (8,8)).
+        let src_box = [4u32, 4, 0, 12, 12, 1];
+        copy_texture_region(list, &dst_loc, 8, 8, 0, &src_loc, &src_box);
+
+        // 3) Cross-family footprint-to-texture copy: BC3_UNORM (77) footprint into BC7_TYPELESS (97) texture.
+        let mut staging_buf = null;
+        let buf_desc: [u32; 14] = [1, 0, 0, 0, 1024, 0, 1, 1 | (1 << 16), 0, 1, 0, 1, 0, 0];
+        let upload_props = [2u32, 0, 0, 0, 0];
+        assert_eq!(
+            crate::resource::create_committed(
+                null,
+                upload_props.as_ptr().cast(),
+                0,
+                buf_desc.as_ptr().cast(),
+                0,
+                null.cast(),
+                &iid(ID3D12Resource::IID),
+                &mut staging_buf,
+            ),
+            S_OK
+        );
+        let fp_ptr = buffer_range(staging_buf, 0, 512).expect("committed upload buffer range");
+        // SAFETY: 512 bytes inside committed `staging_buf`.
+        unsafe {
+            std::ptr::write_bytes(fp_ptr, 0x77, 32);
+            std::ptr::write_bytes(fp_ptr.add(256), 0x88, 32);
+        }
+        let fp_src = CopyLocation {
+            resource: staging_buf,
+            kind: 1,
+            footprint: crate::resource::PlacedFootprint {
+                offset: 0,
+                format: 77, // BC3_UNORM into BC7_TYPELESS
+                width: 8,
+                height: 8,
+                depth: 1,
+                row_pitch: 256,
+            },
+        };
+        copy_texture_region(list, &dst_loc, 0, 0, 0, &fp_src, std::ptr::null());
+
+        // 4) Mismatched copy_resource (16x16 BC3 -> 8x8 BC7) must skip cleanly without poisoning list.
+        copy_resource(list, small, bc3);
+
+        // Read back BC7_TYPELESS row 2 (which received the partial box at y=8..16 and was NOT overwritten by 8x8 fp_src).
+        ensure_state(native, bc7, COPY_SOURCE);
+        let (readback, rb_ptr) = host.shared_buffer(1024).unwrap();
+        // SAFETY: open list; live BC7_TYPELESS texture in COPY_SOURCE.
+        let closed = unsafe {
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(bc7_host),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_BC7_UNORM,
+                            Width: 16,
+                            Height: 16,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            native.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            native.list.Close()
+        };
+        let err_close = host.log_messages();
+        assert!(closed.is_ok(), "Close failed: {closed:?}; debug: {err_close:?}");
+        assert_eq!(err_close, None, "D3D12 errors during recording/close: {err_close:?}");
+        host.execute(&[native]);
+        assert_eq!(host.log_messages(), None, "D3D12 errors during execute");
+
+        // Block row 0 (y=0..4, x=0..8) received the 8x8 cross-family BC3_UNORM footprint copy (0x77).
+        // Block row 2 (y=8..12): x=0..8 (bytes 0..32) came from the full-subresource bounce copy
+        // (`expected_block[0..32]`), and x=8..16 (bytes 32..64) came from the partial-box bounce copy
+        // of `src_box=[4,4,0,12,12,1]` (`expected_block[16..48]`).
+        // SAFETY: submission finished; `rb_ptr` is mapped for 1024 bytes.
+        let (row0_left, row2) = unsafe {
+            (
+                std::slice::from_raw_parts(rb_ptr, 32),
+                std::slice::from_raw_parts(rb_ptr.add(2 * 256), 64),
+            )
+        };
+        assert_eq!(row0_left, &[0x77u8; 32], "cross-family footprint copy did not write expected bytes");
+        assert_eq!(&row2[..32], &expected_block[..32], "full cross-family bounce copy mismatch");
+        assert_eq!(&row2[32..64], &expected_block[16..48], "partial-box cross-family bounce copy mismatch");
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [list, allocator, bc3, bc7, small, staging_buf] {
+            assert_eq!(release(object), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_barrier_and_clear_guards_keep_list_valid() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::{GUID, Interface};
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _ = host.log_messages();
+
+        let null = std::ptr::null();
+        let iid = |g: GUID| guid(g.data1, g.data2, g.data3, g.data4);
+        let mut allocator = null;
+        let mut list = null;
+        let mut rtv_heap = null;
+        let mut dsv_heap = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let rtv_heap_desc = [2u32, 2, 0, 0, 0, 0, 0, 0];
+        let dsv_heap_desc = [3u32, 2, 0, 0, 0, 0, 0, 0];
+        assert_eq!(crate::descriptor::create_heap(null, rtv_heap_desc.as_ptr().cast(), &iid(ID3D12DescriptorHeap::IID), &mut rtv_heap), S_OK);
+        assert_eq!(crate::descriptor::create_heap(null, dsv_heap_desc.as_ptr().cast(), &iid(ID3D12DescriptorHeap::IID), &mut dsv_heap), S_OK);
+
+        let make_tex = |format: u32, flags: u32| -> This {
+            let desc: [u32; 14] = [3, 0, 0, 0, 8, 0, 8, 1 | (1 << 16), format, 1, 0, 0, flags, 0];
+            let props = [1u32, 0, 0, 0, 0];
+            let mut out = null;
+            assert_eq!(
+                crate::resource::create_committed(
+                    null, props.as_ptr().cast(), 0, desc.as_ptr().cast(), 0, null.cast(),
+                    &iid(ID3D12Resource::IID), &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+
+        let plain = make_tex(28, 0); // R8G8B8A8_UNORM, no RT/DS/UAV flags
+        let uav_tex = make_tex(28, 4); // ALLOW_UNORDERED_ACCESS
+        let rt_tex = make_tex(28, 1); // ALLOW_RENDER_TARGET
+        let native = host_list(list).unwrap();
+
+        // 1) ALIASING barrier on committed resources must be dropped.
+        let alias = Barrier { kind: 1, flags: 1, first: plain, second: uav_tex as u64, last: 0 };
+        assert!(host_barrier(native, &alias).is_none());
+
+        // 2) UAV barrier on non-UAV texture must be dropped.
+        let bad_uav = Barrier { kind: 2, flags: 3, first: plain, second: 99, last: 77 };
+        assert!(host_barrier(native, &bad_uav).is_none());
+
+        // 3) UAV barrier on UAV texture strips flags/extra fields and succeeds in D3D12.
+        let good_uav = Barrier { kind: 2, flags: 3, first: uav_tex, second: 99, last: 77 };
+        let translated = host_barrier(native, &good_uav).expect("valid UAV barrier");
+        assert_eq!((translated.kind, translated.flags, translated.second, translated.last), (2, 0, 0, 0));
+        // SAFETY: open list; translated is a valid UAV barrier.
+        unsafe { native.list.ResourceBarrier(std::slice::from_ref(&*(&raw const translated).cast::<D3D12_RESOURCE_BARRIER>())) };
+
+        // 4) clear_rtv / clear_dsv on non-RT / non-DS texture must skip cleanly without poisoning list.
+        let rtv_h0 = crate::descriptor::heap(rtv_heap).start;
+        let rtv_h1 = rtv_h0 + u64::from(crate::descriptor::increment_size(null, 2));
+        let dsv_h0 = crate::descriptor::heap(dsv_heap).start;
+        crate::descriptor::create_rtv(null, plain, null.cast(), rtv_h0);
+        crate::descriptor::create_rtv(null, rt_tex, null.cast(), rtv_h1);
+        crate::descriptor::create_dsv(null, plain, null.cast(), dsv_h0);
+
+        let clear_rt = slot::<extern "system" fn(This, u64, *const [f32; 4], u32, *const Rect)>(list, 0x1a0);
+        let clear_ds = slot::<extern "system" fn(This, u64, u32, f32, u8, u32, *const Rect)>(list, 0x198);
+        let color = [0.25f32, 0.5, 0.75, 1.0];
+        clear_rt(list, rtv_h0, &color, 0, null.cast());
+        clear_ds(list, dsv_h0, 1, 1.0, 0, 0, null.cast());
+
+        // Valid RTV transitioned to SHADER_RESOURCE then cleared must transition cleanly via ensure_state.
+        ensure_state(native, rt_tex, 0xC0);
+        clear_rt(list, rtv_h1, &color, 0, null.cast());
+
+        // SAFETY: open list.
+        let closed = unsafe { native.list.Close() };
+        let err = host.log_messages();
+        assert!(closed.is_ok(), "Close failed: {closed:?}; debug: {err:?}");
+        assert_eq!(err, None, "D3D12 errors: {err:?}");
+        host.execute(&[native]);
+        assert_eq!(host.log_messages(), None);
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [list, allocator, rtv_heap, dsv_heap, plain, uav_tex, rt_tex] {
+            assert_eq!(release(object), 0);
+        }
+    }
+
+    /// Reproduces all recording-time `0x80070057` hazards in `copy_texture_region`
+    /// and `resolve` (unaligned BC box, oversized same-family copy, MSAA->1x copy,
+    /// footprint->MSAA copy, oversized footprint, non-MSAA resolve, typeless
+    /// resolve) alongside valid 2x2 BC3->BC7 bounce and MSAA 4x->1x resolve,
+    /// asserting `Close()` succeeds and zero D3D12 Debug Layer errors fire.
+    #[cfg(windows)]
+    #[test]
+    fn copy_texture_region_and_resolve_invalid_cases_do_not_poison_list() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_BC7_UNORM};
+        use windows::core::{GUID, Interface};
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if cfg!(feature = "diagnostics") && crate::switch::on("DARNER_D3D12_DEBUG") {
+            assert!(host.device.cast::<ID3D12InfoQueue>().is_ok(), "D3D12 debug info queue must be active");
+        }
+        let _ = host.log_messages();
+
+        let null = std::ptr::null();
+        let iid = |g: GUID| guid(g.data1, g.data2, g.data3, g.data4);
+        let mut allocator = null;
+        let mut list = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+
+        let make_tex = |w: u32, h: u32, mips: u16, format: u32, samples: u32, flags: u32| -> This {
+            let desc: [u32; 14] = [3, 0, 0, 0, w, 0, h, 1 | (u32::from(mips) << 16), format, samples, 0, 0, flags, 0];
+            let props = [1u32, 0, 0, 0, 0];
+            let mut out = null;
+            assert_eq!(
+                crate::resource::create_committed(
+                    null, props.as_ptr().cast(), 0, desc.as_ptr().cast(), 0, null.cast(),
+                    &iid(ID3D12Resource::IID), &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+
+        let bc3 = make_tex(16, 16, 5, 76, 1, 0);
+        let bc7 = make_tex(16, 16, 5, 97, 1, 0);
+        let t16 = make_tex(16, 16, 1, 28, 1, 0);
+        let t8 = make_tex(8, 8, 1, 28, 1, 0);
+        let msaa4 = make_tex(8, 8, 1, 28, 4, 1);
+        let typeless_msaa = make_tex(8, 8, 1, 27, 4, 1);
+        let typeless_1x = make_tex(8, 8, 1, 27, 1, 0);
+
+        let mut staging_buf = null;
+        let buf_desc: [u32; 14] = [1, 0, 0, 0, 8192, 0, 1, 1 | (1 << 16), 0, 1, 0, 1, 0, 0];
+        let upload_props = [2u32, 0, 0, 0, 0];
+        assert_eq!(
+            crate::resource::create_committed(
+                null, upload_props.as_ptr().cast(), 0, buf_desc.as_ptr().cast(), 0, null.cast(),
+                &iid(ID3D12Resource::IID), &mut staging_buf,
+            ),
+            S_OK
+        );
+
+        let sub_loc = |r: This, sub: u64| CopyLocation {
+            resource: r,
+            kind: 0,
+            footprint: crate::resource::PlacedFootprint { offset: sub, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        let fp_loc = |fmt: u32, w: u32, h: u32, pitch: u32| CopyLocation {
+            resource: staging_buf,
+            kind: 1,
+            footprint: crate::resource::PlacedFootprint { offset: 0, format: fmt, width: w, height: h, depth: 1, row_pitch: pitch },
+        };
+
+        // 1) Unaligned BC source box (previously id=873 -> 0x80070057).
+        let bad_bc_box = [1u32, 1, 0, 5, 5, 1];
+        copy_texture_region(list, &sub_loc(bc7, 0), 0, 0, 0, &sub_loc(bc3, 0), &bad_bc_box);
+
+        // 2) Oversized same-family copy 16x16 -> 8x8 (previously id=858 -> 0x80070057).
+        copy_texture_region(list, &sub_loc(t8, 0), 0, 0, 0, &sub_loc(t16, 0), std::ptr::null());
+
+        // 3) MSAA 4x -> 1x same-family copy (previously id=849 -> 0x80070057).
+        copy_texture_region(list, &sub_loc(t8, 0), 0, 0, 0, &sub_loc(msaa4, 0), std::ptr::null());
+
+        // 4) Footprint copy into MSAA 4x texture (previously id=849 -> 0x80070057).
+        copy_texture_region(list, &sub_loc(msaa4, 0), 0, 0, 0, &fp_loc(28, 8, 8, 256), std::ptr::null());
+
+        // 5) Oversized footprint 16x16 into 8x8 texture (previously id=858 -> 0x80070057).
+        copy_texture_region(list, &sub_loc(t8, 0), 0, 0, 0, &fp_loc(28, 16, 16, 256), std::ptr::null());
+
+        // 6) Non-MSAA ResolveSubresource (previously id=880 -> 0x80070057).
+        resolve(list, t8, 0, t8, 0, 28);
+        resolve(list, t8, 0, t16, 0, 28);
+
+        // 7) TYPELESS ResolveSubresource format (previously id=878 -> 0x80070057).
+        resolve(list, typeless_1x, 0, typeless_msaa, 0, 27);
+
+        // 8) Valid MSAA 4x -> 1x ResolveSubresource with typed format succeeds cleanly.
+        resolve(list, typeless_1x, 0, typeless_msaa, 0, 28);
+
+        // 9) Valid 2x2 BC3 mip 3 -> BC7 mip 3 bounce with byte-exact GPU readback.
+        let native = host_list(list).unwrap();
+        let bc3_h = crate::resource::host_resource(bc3).unwrap();
+        let bc7_h = crate::resource::host_resource(bc7).unwrap();
+        let (up, up_ptr) = host.shared_buffer(512).unwrap();
+        let pattern = [0xCDu8; 16];
+        // SAFETY: 512-byte mapped upload buffer.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), up_ptr, 16) };
+        ensure_state(native, bc3, COPY_DEST);
+        // SAFETY: open list; upload 2x2 mip 3 into BC3_TYPELESS via 4x4 BC3_UNORM footprint.
+        unsafe {
+            let dst_l = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(bc3_h),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 3 },
+            };
+            let src_l = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&up),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT(77),
+                            Width: 4,
+                            Height: 4,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            native.list.CopyTextureRegion(&dst_l, 0, 0, 0, &src_l, None);
+        }
+        crate::texture::host_written(bc3);
+        crate::texture::host_write_listed(native, bc3);
+        copy_texture_region(list, &sub_loc(bc7, 3), 0, 0, 0, &sub_loc(bc3, 3), std::ptr::null());
+
+        ensure_state(native, bc7, COPY_SOURCE);
+        let (rb, rb_ptr) = host.shared_buffer(512).unwrap();
+        // SAFETY: open list; read back mip 3 of BC7_TYPELESS.
+        let closed = unsafe {
+            let src_l = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(bc7_h),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 3 },
+            };
+            let dst_l = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_BC7_UNORM,
+                            Width: 4,
+                            Height: 4,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            native.list.CopyTextureRegion(&dst_l, 0, 0, 0, &src_l, None);
+            native.list.Close()
+        };
+        let err_close = host.log_messages();
+        assert!(closed.is_ok(), "Close failed: {closed:?}; debug: {err_close:?}");
+        assert_eq!(err_close, None, "D3D12 errors during recording/close: {err_close:?}");
+        host.execute(&[native]);
+        assert_eq!(host.log_messages(), None, "D3D12 errors during execute");
+
+        // SAFETY: submission finished; `rb_ptr` holds 512 mapped bytes.
+        let got = unsafe { std::slice::from_raw_parts(rb_ptr, 16) };
+        assert_eq!(got, &pattern, "2x2 BC3->BC7 mip bounce bytes mismatch");
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [list, allocator, bc3, bc7, t16, t8, msaa4, typeless_msaa, typeless_1x, staging_buf] {
+            assert_eq!(release(object), 0);
+        }
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -5503,8 +6685,9 @@ mod twin_family_tests {
 
     /// Pairs D3D12 copies as they are, which `twin_plan` must leave so: a raw
     /// 16-byte footprint into a BC twin (allowed: one texel per 4x4 block; a
-    /// retag to the twin's format would read 1 block where 16 are), and
-    /// depth with stencil (two planes) beside a colour format of its size.
+    /// retag to the twin's format would read 1 block where 16 are); planar
+    /// cross-family pairs (`R24G8`/`R32G8X24` into colour) return `TwinPlan::Left`
+    /// rather than poisoning Close with `0x80070057`.
     #[test]
     fn twin_plan_keeps_the_title_copy_where_d3d12_allows_it() {
         let Some(device) = device() else { return };
@@ -5519,7 +6702,7 @@ mod twin_family_tests {
         let mut planar = unsafe { colour.GetDesc() };
         for (a, b) in [(DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM), (DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT)] {
             planar.Format = a;
-            assert!(matches!(twin_plan(&device, b, &index(&colour, 0), Some(&planar)), TwinPlan::Direct), "{a:?} into {b:?}");
+            assert!(matches!(twin_plan(&device, b, &index(&colour, 0), Some(&planar)), TwinPlan::Left), "{a:?} into {b:?}");
         }
         // And the pair of #452 is not.
         let bc3 = texture(&device, 64, 1, SOURCE_FORMAT);

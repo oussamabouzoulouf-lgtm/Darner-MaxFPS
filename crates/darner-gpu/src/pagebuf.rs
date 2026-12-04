@@ -406,6 +406,10 @@ impl Heap {
 /// The pool's heaps by place; a place is empty after its heap went back.
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
+/// Heaps of the pool given back since the start ([`give_back_locked`]): on the card, in the PC's
+/// memory.
+static HEAPS_GIVEN_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// A run of tiles taken from the pool: the heap's place, the heap, the
 /// first tile, the tiles, and whether the heap is on the card.
 struct Run {
@@ -664,9 +668,16 @@ fn take_from(device: &ID3D12Device, count: u32, room: &dyn Fn() -> bool, must: b
 /// `DARNER_PAGE_PACK=1` (off, under test): tiles are taken from the fullest heaps
 /// first, so the emptier ones drain and go back whole ([`give_back`] lets a heap go
 /// only when every tile of it is free). In place order, a 2 h 40 min run ended with
-/// 3.8 GB of tiles spread over 5.7 GB of heaps in the PC's memory.
+/// 3.8 GB of tiles spread over 5.7 GB of heaps in the PC's memory. (Darner-fix, RTX 4080, log
+/// darner-nvidia-20261203-144725, mode 3: tiles in the PC's memory 807 -> 2581 -> 2108 MB over 70
+/// minutes while the heaps there only grew, 960 -> 3968 MB (62), 1.86 GB free inside them at the
+/// end. With it, log 190458: 4 heaps went back, but about 900 MB stayed free inside 22 heaps after
+/// the peak, the tiles of live windows keeping each heap: nothing is moved, only which free tile a
+/// new one is.)
 fn pack_heaps() -> bool {
-    crate::asked_for!("DARNER_PAGE_PACK")
+    // (`DARNER_PAGE_COMPACT` needs it: in place order the heap being emptied, its old tiles back,
+    // would be the first to take new ones.)
+    crate::asked_for!("DARNER_PAGE_PACK") || compact_on()
 }
 
 /// The order heaps (place, free tiles) are taken from: by place, or with `pack`
@@ -677,6 +688,119 @@ fn heap_order(mut fits: Vec<(usize, u32)>, pack: bool) -> Vec<usize> {
         fits.sort_by_key(|&(at, free)| (free, at));
     }
     fits.into_iter().map(|(at, _)| at).collect()
+}
+
+/// `DARNER_PAGE_COMPACT=1` (off, under test): the tiles of windows written straight in move out of
+/// the emptiest heap in the PC's memory into free tiles of fuller ones, so that heap goes back
+/// whole ([`give_back_locked`]). `DARNER_PAGE_PACK` only chooses where new tiles go; the tiles of
+/// windows that live on keep every heap they lie in. RTX 4080, FG 2X, mode 3, log
+/// darner-nvidia-20261203-213710: at 21:12:05 the heaps in the PC's memory held 1,984 MB (31) for
+/// 818 MB of tiles (59 % free), and from minute 8 to the end of 46 minutes not one heap went back
+/// (4 in all); the heaps follow the highest demand reached, as without `PAGE_PACK`
+/// (darner-nvidia-20261203-144725: 3,968 MB for 2,242 MB). Once in [`compact_frames`] frames
+/// (`crate::shadow` `paged_compact`), [`choose_compaction`] picks the emptiest heap whose tiles
+/// may all move and fit elsewhere, and at most [`compact_tiles`] of its tiles are asked to move
+/// at their windows' next takes ([`Paged::take_compact`]).
+pub(crate) fn compact_on() -> bool {
+    crate::asked_for!("DARNER_PAGE_COMPACT")
+}
+
+/// [`compact_on`]'s frames between looks (`DARNER_PAGE_COMPACT_FRAMES`; 120; 0: never).
+pub(crate) fn compact_frames() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DARNER_PAGE_COMPACT_FRAMES").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(120))
+}
+
+/// [`compact_on`]'s most tiles asked to move a look (`DARNER_PAGE_COMPACT_TILES`; 64, 4 MiB copied
+/// on the submitting thread, about half a millisecond).
+pub(crate) fn compact_tiles() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DARNER_PAGE_COMPACT_TILES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(64))
+}
+
+/// A heap fuller than this is not emptied: moving its tiles costs more than it gives back.
+const COMPACT_MOST_USED: u32 = HEAP_TILES / 2;
+
+/// `DARNER_PAGE_COMPACT`, since the start: 0 heaps chosen to empty; 1 tiles asked to move; 2 tiles
+/// moved (mapped onto their new tiles); 3 tiles that found no free tile elsewhere.
+pub(crate) static COMPACT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The heap to empty, of heaps in the PC's memory the CPU sees, each as (place, tiles used, tiles
+/// that may move, tiles that may not): the one with the fewest tiles used, at most
+/// [`COMPACT_MOST_USED`], none fixed and some to move, whose movable tiles fit in the free tiles
+/// of the others; none if there is only one heap.
+fn compact_victim(heaps: &[(usize, u32, u32, u32)]) -> Option<usize> {
+    if heaps.len() < 2 {
+        return None;
+    }
+    let free_all: u32 = heaps.iter().map(|&(_, used, _, _)| HEAP_TILES.saturating_sub(used)).sum();
+    heaps
+        .iter()
+        .filter(|&&(_, used, movable, fixed)| fixed == 0 && movable > 0 && used <= COMPACT_MOST_USED)
+        .filter(|&&(_, used, movable, _)| movable <= free_all - HEAP_TILES.saturating_sub(used))
+        .min_by_key(|&&(place, used, _, _)| (used, place))
+        .map(|&(place, ..)| place)
+}
+
+/// [`compact_victim`] over the pool's heaps in the PC's memory the CPU sees, weighed by `pagers`
+/// (the buffers held page by page, [`Paged::weigh_tiles`]). The place of the heap to empty.
+pub(crate) fn choose_compaction<'a>(pagers: impl Iterator<Item = &'a Paged>) -> Option<usize> {
+    let places = POOL.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let mut weights = vec![[0u32; 2]; places];
+    for paged in pagers {
+        paged.weigh_tiles(&mut weights);
+    }
+    let heaps: Vec<(usize, u32, u32, u32)> = {
+        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter()
+            .enumerate()
+            .filter_map(|(place, h)| h.as_ref().filter(|h| !h.card && h.cpu != 0).map(|h| (place, h)))
+            .map(|(place, h)| {
+                let [movable, fixed] = weights.get(place).copied().unwrap_or([0, 0]);
+                (place, HEAP_TILES - h.free_tiles(), movable, fixed)
+            })
+            .collect()
+    };
+    let chosen = compact_victim(&heaps);
+    if chosen.is_some() {
+        COMPACT[0].fetch_add(1, Ordering::Relaxed);
+    }
+    chosen
+}
+
+/// Up to `count` free tiles of heaps in the PC's memory the CPU sees, but the one at `avoid`, the
+/// fullest heaps first; no heap is made. `None` if there are none.
+fn take_direct_avoiding(device: &ID3D12Device, count: u32, avoid: usize) -> Option<Vec<Run>> {
+    let _ = device;
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let fits: Vec<(usize, u32)> = (0..pool.len())
+        .filter(|&at| at != avoid)
+        .filter_map(|at| pool[at].as_ref().filter(|h| !h.card && h.cpu != 0).map(|h| (at, h.free_tiles())))
+        .collect();
+    let mut left = count;
+    let mut runs: Vec<Run> = Vec::new();
+    for at in heap_order(fits, true) {
+        if left == 0 {
+            break;
+        }
+        let Some(h) = pool[at].as_mut() else {
+            continue;
+        };
+        while left > 0 {
+            let Some(run) = h.free.first_mut() else {
+                break;
+            };
+            let n = run.1.min(left);
+            runs.push(Run { place: at, heap: h.heap.clone(), first: run.0, tiles: n, card: false, cpu: h.cpu });
+            run.0 += n;
+            run.1 -= n;
+            if run.1 == 0 {
+                h.free.remove(0);
+            }
+            left -= n;
+        }
+    }
+    (!runs.is_empty()).then_some(runs)
 }
 
 /// Gives runs (the heap's place, first tile, tiles) back; runs that touch
@@ -714,6 +838,7 @@ fn give_back_locked(pool: &mut [Option<Heap>], runs: &[(usize, u32, u32)]) {
         if h.free_tiles() == HEAP_TILES && pool.iter().flatten().filter(|o| o.card == card).count() > 1 {
             pool[place] = None;
             STATS[if card { 4 } else { 5 }].fetch_sub(HEAP_BYTES, Ordering::Relaxed);
+            HEAPS_GIVEN_BACK[usize::from(!card)].fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -817,6 +942,10 @@ struct State {
     want_out: Vec<u32>,
     /// Mode 4: offsets the CPU wrote into hot tiles since the last take, to be sent.
     hot_dirty: Vec<(usize, usize)>,
+    /// `DARNER_PAGE_COMPACT=1`: tiles to move out of the heap at `compact_from` at the next take
+    /// ([`Paged::want_compact`], [`Paged::take_compact`]).
+    compact: Vec<u32>,
+    compact_from: usize,
 }
 
 /// Mode 4 (`crate::hotpages`), since the start: 0 tiles hot now (on the card); 1 tiles moved to the
@@ -871,6 +1000,11 @@ pub(crate) struct Plan {
     pub(crate) hot_out: Vec<(u32, u32, u32)>,
     /// Mode 4: the copies the send's list makes for hot tiles (`crate::host` `card_record`).
     pub(crate) hot_copies: Vec<HotCopy>,
+    /// `DARNER_PAGE_COMPACT=1`: tiles written straight in whose bytes the take copied to another
+    /// tile of the pool: (tile, its new tile, its old tile), both [`pack`], sorted by tile. Mapped
+    /// onto the new tile ahead of the send's list; the old tile goes back to the pool once the
+    /// submissions in the air have finished ([`Paged::take_compact`]).
+    pub(crate) compact: Vec<(u32, u32, u32)>,
 }
 
 impl Plan {
@@ -882,6 +1016,7 @@ impl Plan {
             && self.hot_in.is_empty()
             && self.hot_out.is_empty()
             && self.hot_copies.is_empty()
+            && self.compact.is_empty()
     }
 }
 
@@ -959,6 +1094,8 @@ impl Paged {
                 want_in: Vec::new(),
                 want_out: Vec::new(),
                 hot_dirty: Vec::new(),
+                compact: Vec::new(),
+                compact_from: usize::MAX,
             }),
             given: AtomicU32::new(0),
             written: std::sync::atomic::AtomicBool::new(false),
@@ -1211,6 +1348,15 @@ impl Paged {
     pub(crate) fn map(&self, queue: &ID3D12CommandQueue, device: &ID3D12Device, buffer: &ID3D12Resource, plan: &Plan) -> bool {
         if !plan.direct.is_empty() {
             self.map_direct(queue, buffer, &plan.direct);
+        }
+        // `DARNER_PAGE_COMPACT=1`: tiles whose bytes the take copied (none of them in
+        // `plan.direct`): mapped onto their new tiles ahead of the send's list; their old tiles
+        // wait for the submissions in the air, which may still read through the old mappings.
+        if !plan.compact.is_empty() {
+            let pairs: Vec<(u32, u32)> = plan.compact.iter().map(|&(tile, new, _)| (tile, new)).collect();
+            let mapped = Self::map_pairs(queue, buffer, &pairs);
+            COMPACT[2].fetch_add(mapped, Ordering::Relaxed);
+            retire(Leaving { tiles: plan.compact.iter().map(|&(_, _, old)| (unpack(old).0, unpack(old).1, false)).collect(), class: self.class });
         }
         // Mode 4: after the tiles above (a tile given memory and made hot in one take ends on
         // the card), and ahead of the send's list, which fills the tiles moved to the card.
@@ -1534,6 +1680,128 @@ impl Paged {
         tiles.sort_unstable();
         tiles.dedup();
         tiles
+    }
+
+    /// `DARNER_PAGE_COMPACT=1`: this buffer's tiles in the PC's memory, counted by the heap's place
+    /// into `weights` (`[movable, fixed]`; places past its end are passed over): a tile of a buffer
+    /// written straight in, not hot, whose mapping is on the queue, may move (only the CPU writes
+    /// it, behind [`Paged::gate`]); any other may not (the card may write it, or a take maps it).
+    pub(crate) fn weigh_tiles(&self, weights: &mut [[u32; 2]]) {
+        let direct = self.direct.load(Ordering::Acquire);
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (tile, &at) in state.at.iter().enumerate() {
+            if at == NOWHERE || bit(&state.card, tile as u32) {
+                continue;
+            }
+            let Some(weight) = weights.get_mut(unpack(at).0) else {
+                continue;
+            };
+            let movable = direct && Self::may_move(&state, tile as u32);
+            weight[usize::from(!movable)] += 1;
+        }
+    }
+
+    /// Whether tile `tile` of a buffer written straight in may have its bytes moved: it has memory
+    /// the CPU sees, its mapping is on the queue (not waiting in `pending`), and it is not hot.
+    fn may_move(state: &State, tile: u32) -> bool {
+        state.cpu.get(tile as usize).is_some_and(|&cpu| cpu != 0)
+            && state.at[tile as usize] != NOWHERE
+            && !bit(&state.card, tile)
+            && state.hot.get(tile as usize).is_none_or(|&h| h == NOWHERE)
+            && !state.pending.contains(&tile)
+    }
+
+    /// `DARNER_PAGE_COMPACT=1`: of this buffer's tiles in the heap at `from`, at most `most` are
+    /// to move at its next take ([`Paged::take_compact`]). The number asked.
+    pub(crate) fn want_compact(&self, from: usize, most: u32) -> u32 {
+        if most == 0 || !self.direct.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let tiles: Vec<u32> = (0..self.tiles)
+            .filter(|&t| state.at[t as usize] != NOWHERE && unpack(state.at[t as usize]).0 == from && Self::may_move(&state, t))
+            .take(most as usize)
+            .collect();
+        let n = tiles.len() as u32;
+        state.compact = tiles;
+        state.compact_from = from;
+        COMPACT[1].fetch_add(u64::from(n), Ordering::Relaxed);
+        n
+    }
+
+    /// `DARNER_PAGE_COMPACT=1`, at a take (under the copy's `dirty` lock, so in the order of the
+    /// queue): the tiles [`Paged::want_compact`] asked for get tiles of other heaps in the PC's
+    /// memory the CPU sees, the fullest first ([`take_direct_avoiding`]; none is made for this),
+    /// and their 64 KiB are copied there through the heaps' mappings. Writes straight in wait
+    /// behind [`Paged::gate`] meanwhile, and the ones after it write the new tiles. The moves go
+    /// into `plan.compact`, mapped ahead of the send's list ([`Paged::map`]): a list submitted
+    /// after that send reads the new tiles, and the lists in the air read the old ones, which keep
+    /// their bytes until those lists have finished.
+    ///
+    /// What keeps this right (keep it so): every take's plan is mapped, in the order of the takes,
+    /// by one thread at a time (`Host::card_before`, or the sender in publish order); a take whose
+    /// plans would be dropped moves nothing (`crate::host::Host::card_work_made`); and
+    /// [`Paged::map_direct`] reads `State::at` when it maps, not when it took. A tile moved by a
+    /// take whose map is still to come may be moved again by a later take: the later map runs
+    /// after the earlier one, and each old tile is retired after its own map.
+    pub(crate) fn take_compact(&self, device: &ID3D12Device, plan: &mut Plan) {
+        let (want, from) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.compact.is_empty() {
+                return;
+            }
+            (std::mem::take(&mut state.compact), std::mem::replace(&mut state.compact_from, usize::MAX))
+        };
+        let _gate = self.gate.write().unwrap_or_else(|e| e.into_inner());
+        if !self.direct.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tiles: Vec<u32> = want
+            .into_iter()
+            .filter(|&t| t < self.tiles && unpack(state.at[t as usize]).0 == from && Self::may_move(&state, t) && !plan.direct.contains(&t))
+            .collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        if tiles.is_empty() {
+            return;
+        }
+        let Some(runs) = take_direct_avoiding(device, tiles.len() as u32, from) else {
+            COMPACT[3].fetch_add(tiles.len() as u64, Ordering::Relaxed);
+            return;
+        };
+        let got: u32 = runs.iter().map(|r| r.tiles).sum();
+        COMPACT[3].fetch_add(u64::from(tiles.len() as u32 - got), Ordering::Relaxed);
+        // (old, new) of the bytes to copy, done once `state` is let go: only the gate is held
+        // through the copies (writes straight in wait behind it; nothing else writes these tiles,
+        // and no list reads the new ones before their mapping, which the caller puts on the queue
+        // after this returns).
+        let mut copies: Vec<(usize, usize)> = Vec::with_capacity(got as usize);
+        let mut next = tiles.iter();
+        for run in &runs {
+            for k in 0..run.tiles {
+                let Some(&tile) = next.next() else {
+                    break;
+                };
+                let new_cpu = run.cpu + (run.first + k) as usize * TILE as usize;
+                copies.push((state.cpu[tile as usize], new_cpu));
+                let new = pack(run.place, run.first + k);
+                plan.compact.push((tile, new, state.at[tile as usize]));
+                state.at[tile as usize] = new;
+                state.cpu[tile as usize] = new_cpu;
+                count_tile(self.class, false, true);
+            }
+        }
+        drop(state);
+        for (old_cpu, new_cpu) in copies {
+            // SAFETY: two tiles of heaps in the PC's memory, each inside its heap's mapping
+            // (`Heap::cpu`, `TILE` bytes from a tile's start), not the same tile (the new one was
+            // free, the old one the buffer's until its retire, after the map). The old tile is
+            // read only: no list writes a buffer written straight in, and writes straight in wait
+            // behind the gate, which is held.
+            unsafe { std::ptr::copy_nonoverlapping(old_cpu as *const u8, new_cpu as *mut u8, TILE as usize) };
+        }
+        plan.compact.sort_unstable_by_key(|m| m.0);
     }
 
     /// Mode 3: the buffer is written straight in no more (a shader write was declared for it):
@@ -2121,6 +2389,28 @@ pub(crate) fn line() -> String {
             s[22],
             s[23],
             s[24] >> 20
+        ));
+    }
+    // Free tiles inside the heaps (memory held, of no use until their heap goes back whole) and
+    // the heaps that went back (`DARNER_PAGE_PACK` is for the first).
+    let free = {
+        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let of = |card: bool| pool.iter().flatten().filter(|h| h.card == card).map(|h| u64::from(h.free_tiles())).sum::<u64>() * TILE;
+        [of(true), of(false)]
+    };
+    out.push_str(&format!(
+        "; free inside the pool's heaps {} MB on the card + {} MB in the PC's memory; heaps given back {} on the card + {} in the PC's memory (DARNER_PAGE_PACK={})",
+        free[0] >> 20,
+        free[1] >> 20,
+        HEAPS_GIVEN_BACK[0].load(Ordering::Relaxed),
+        HEAPS_GIVEN_BACK[1].load(Ordering::Relaxed),
+        u8::from(pack_heaps())
+    ));
+    if compact_on() {
+        let c = COMPACT.each_ref().map(|n| n.load(Ordering::Relaxed));
+        out.push_str(&format!(
+            "; compaction (DARNER_PAGE_COMPACT=1): {} heaps chosen to empty, {} tiles asked to move, {} moved, {} found no room",
+            c[0], c[1], c[2], c[3]
         ));
     }
     out
@@ -3129,6 +3419,55 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
         }
         assert_eq!(paged.bytes().0, u64::from(given_total) * TILE);
+
+        // 4. `DARNER_PAGE_COMPACT`: the buffer's tiles in their heap move into another heap (made
+        // here: the tiles up to it are taken, those of the first heap given back, one tile of the
+        // new heap held); its shader still reads title memory, the old tiles go back once the
+        // lists in the air have run, and writes after the move land in the new tiles.
+        let from = unpack(paged.state.lock().unwrap().at[1]).0;
+        let free_there = POOL.lock().unwrap().get(from).and_then(Option::as_ref).map_or(0, Heap::free_tiles);
+        let spare = take_from(device, free_there + 1, &|| false, false, Where::Direct).expect("tiles up to a second heap");
+        let (fill, held): (Vec<&Run>, Vec<&Run>) = spare.iter().partition(|r| r.place == from);
+        give_back(&fill.iter().map(|r| (r.place, r.first, r.tiles)).collect::<Vec<_>>());
+        assert!(!held.is_empty(), "a tile of another heap is held");
+        let ours_there = {
+            let state = paged.state.lock().unwrap();
+            (0..TILES as u32).filter(|&t| state.at[t as usize] != NOWHERE && unpack(state.at[t as usize]).0 == from).count() as u32
+        };
+        assert_eq!(paged.want_compact(from, u32::MAX), ours_there);
+        let mut plan = Plan::default();
+        paged.take_compact(device, &mut plan);
+        assert_eq!(plan.compact.len() as u32, ours_there, "every tile found a free tile in the other heap");
+        let moved = COMPACT[2].load(Ordering::Relaxed);
+        assert!(paged.map(host.queue(), device, &buffer, &plan));
+        assert_eq!(COMPACT[2].load(Ordering::Relaxed) - moved, u64::from(ours_there), "each move is mapped");
+        for &(tile, new, old) in &plan.compact {
+            assert_eq!(unpack(old).0, from);
+            assert_ne!(unpack(new).0, from, "tile {tile} left its heap");
+            assert_eq!(paged.state.lock().unwrap().at[tile as usize], new);
+        }
+        // The old tiles are filled with a byte no title memory here holds (their retire is still
+        // to come in the test's queue): a mapping left on any of them would read it.
+        for &(_, _, old) in &plan.compact {
+            let (place, in_heap) = unpack(old);
+            let cpu = POOL.lock().unwrap()[place].as_ref().expect("the old heap").cpu;
+            // SAFETY: a tile inside the old heap's mapping; nothing maps it any more (moved above).
+            unsafe { std::ptr::write_bytes((cpu + in_heap as usize * t) as *mut u8, 0xa5, t) };
+        }
+        same(&look("after the tiles moved"), &title, "after the tiles moved");
+        let moved_tiles: Vec<u32> = plan.compact.iter().map(|m| m.0).collect();
+        for round in 0..10 {
+            for &tile in &moved_tiles {
+                let (a, b) = paged.span(tile);
+                let at = a + (next() as usize % (b - a - 64));
+                for k in 0..32 {
+                    title[at + k] = (next() as u8) | 1;
+                }
+                assert_eq!(write(&title, at, at + 32), 0, "round {round} after the move: tile {tile} has memory");
+            }
+            same(&look(&format!("round {round} after the move")), &title, &format!("round {round} after the move"));
+        }
+        give_back(&held.iter().map(|r| (r.place, r.first, r.tiles)).collect::<Vec<_>>());
         // The neighbour's tiles still hold its bytes; ours without memory read zeros (above).
         drop(list);
         eprintln!("{}", line());
@@ -3190,6 +3529,20 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// 256 MiB each: committed; reserved over PC tiles in order; the same tiles shuffled; reserved
     /// over tiles on the card. The reserved buffer over PC tiles must read at least 0.7 times as
     /// fast as the committed one.
+    /// `DARNER_PAGE_COMPACT`: the heap emptied is the one with the fewest tiles used, at most half
+    /// used, with no tile that may not move and some that may, whose tiles fit in the others'
+    /// free tiles; never the only heap.
+    #[test]
+    fn compaction_empties_the_emptiest_heap_whose_tiles_may_all_move_and_fit() {
+        // (place, used, movable, fixed)
+        assert_eq!(super::compact_victim(&[(0, 10, 10, 0)]), None, "the only heap stays");
+        assert_eq!(super::compact_victim(&[(0, 900, 900, 0), (1, 100, 100, 0), (2, 50, 40, 10)]), Some(1), "a heap with a fixed tile is passed by");
+        assert_eq!(super::compact_victim(&[(0, 1000, 1000, 0), (1, 400, 400, 0)]), None, "400 tiles do not fit in 24 free ones");
+        assert_eq!(super::compact_victim(&[(0, 600, 600, 0), (1, 700, 700, 0)]), None, "both more than half used");
+        assert_eq!(super::compact_victim(&[(3, 80, 80, 0), (1, 80, 80, 0), (2, 900, 900, 0)]), Some(1), "ties by place");
+        assert_eq!(super::compact_victim(&[(0, 30, 0, 0), (1, 500, 500, 0)]), Some(1), "nothing to move in heap 0 (its tiles are going back)");
+    }
+
     /// `DARNER_PAGE_PACK`: the fullest heaps give tiles first, full ones are passed by;
     /// without it, the pool's order.
     #[test]
