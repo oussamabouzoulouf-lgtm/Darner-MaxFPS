@@ -912,6 +912,15 @@ fn main() -> Result<()> {
             // The mods folder is every path's, not only play's: a script that runs the
             // title directly loads the same DLLs.
             play::load_mods();
+            // AmericasLauncher starts `run --execute` on Series X. This fork launches a
+            // 1920x1080 picture with DLSS 2x (Performance + frame generation 2X).
+            #[cfg(windows)]
+            let console = if execute {
+                play::apply_1080_dlss2();
+                Console::SeriesS
+            } else {
+                console
+            };
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]

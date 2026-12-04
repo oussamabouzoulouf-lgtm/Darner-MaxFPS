@@ -2659,6 +2659,108 @@ fn keep_ram() {
     }
 }
 
+/// Launch profile for `victory run --execute` (AmericasLauncher): a 1920x1080 picture
+/// (Series S, picture size left at the game's 1080p) and DLSS at 2x — Performance
+/// upscales 960x540 to 1080p, and frame generation is DLSS 2X.
+/// Writes the same rows into `darner-settings.txt` so F1 shows them.
+#[cfg(windows)]
+pub(crate) fn apply_1080_dlss2() {
+    use clap::Parser;
+    #[derive(clap::Parser)]
+    struct Plain {
+        #[command(flatten)]
+        play: Play,
+    }
+    let home_dir = home().ok();
+    let menu_path = home_dir.as_ref().map(|h| h.join("darner-settings.txt"));
+    if let Some(path) = menu_path.as_ref() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let next = with_1080_dlss2(&text);
+        if next != text.replace("\r\n", "\n").replace('\r', "\n") && write_whole(path, &next.replace('\n', "\r\n")).is_err() {
+            eprintln!("1080p DLSS 2x: could not write {}", path.display());
+        }
+    }
+    let menu = menu_path
+        .as_ref()
+        .map(|p| parse_menu(&std::fs::read_to_string(p).unwrap_or_default()))
+        .unwrap_or_default();
+    let mut plain = Plain::parse_from(["play"]);
+    plain.play.series_s = true;
+    plain.play.dlss = "performance".to_owned();
+    plain.play.framegen = Some(2);
+    plain.play.fg_type = "dlss".to_owned();
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let streamline = streamline_dir(&here);
+    if streamline.is_none() {
+        eprintln!("DLSS 2x needs NVIDIA Streamline. Run Get-NVIDIA-DLSS.cmd once, then relaunch.");
+    }
+    let (s, _) = settings(&plain.play, &menu, streamline.as_deref());
+    // SAFETY: start path, before other threads.
+    unsafe {
+        for key in [
+            "DARNER_NATIVE_1440P",
+            "DARNER_RENDER_1080P",
+            "DARNER_NATIVE_SIZE",
+            "DARNER_DLSS",
+            "DARNER_DLSS_MODE",
+            "DARNER_FRAMEGEN",
+            "DARNER_FRAMEGEN_X",
+            "DARNER_FSR_FRAMEGEN",
+            "DARNER_PC_FSR",
+        ] {
+            if !s.contains_key(key) {
+                std::env::remove_var(key);
+            }
+        }
+        for (k, v) in &s {
+            if k == NO_DLSS_NOTE {
+                continue;
+            }
+            std::env::set_var(k, v);
+        }
+        std::env::set_var("DARNER_WINDOW_MAX", "1920x1080");
+        if let Some(path) = menu_path.as_ref() {
+            std::env::set_var("DARNER_MENU_FILE", path);
+        }
+        if let Some(dir) = streamline.as_ref() {
+            std::env::set_var("DARNER_STREAMLINE_DIR", dir);
+        }
+    }
+    eprintln!("Launch: 1920x1080, DLSS Performance (2x from 960x540), frame generation DLSS 2X");
+}
+
+/// Puts the 1080p + DLSS 2x rows into a settings file, replacing older picture choices.
+fn with_1080_dlss2(text: &str) -> String {
+    const SET: &[(&str, &str)] = &[
+        ("DARNER_MENU_PRESET", "custom"),
+        ("DARNER_MENU_CONSOLE", "series-s"),
+        ("DARNER_MENU_S_RES", "540"),
+        ("DARNER_MENU_DLSS", "performance"),
+        ("DARNER_MENU_FRAMEGEN", "2"),
+        ("DARNER_MENU_FG_TYPE", "dlss"),
+    ];
+    const DROP: &[&str] = &["DARNER_MENU_S_OUT", "DARNER_MENU_RES"];
+    let mut kept: Vec<(String, String)> = text
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned())))
+        .filter(|(k, _)| k.starts_with("DARNER_") && !DROP.contains(&k.as_str()) && !SET.iter().any(|(n, _)| *n == k))
+        .collect();
+    for (k, v) in SET {
+        kept.push(((*k).to_owned(), (*v).to_owned()));
+    }
+    let mut out = String::from("# 1080p + DLSS 2x (Series S picture, Performance, frame generation 2X)\n");
+    for (k, v) in kept {
+        out.push_str(&k);
+        out.push('=');
+        out.push_str(&v);
+        out.push('\n');
+    }
+    out
+}
+
 /// What a plain `darner play` puts into the environment, for `shaders`, `warm` and
 /// `preload` run on their own: several of these switches are part of the shader cache
 /// key, so translations and pipelines made without them are not the ones a start looks for.
@@ -2790,6 +2892,21 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_profile_is_1080p_dlss_2x() {
+        let out = with_1080_dlss2(
+            "DARNER_MENU_CONSOLE=series-x\r\nDARNER_MENU_RES=4k\r\nDARNER_MENU_S_OUT=1440\r\nDARNER_AMBIENT=0.8\r\n",
+        );
+        assert!(out.contains("DARNER_MENU_CONSOLE=series-s"), "{out}");
+        assert!(out.contains("DARNER_MENU_S_RES=540"), "{out}");
+        assert!(out.contains("DARNER_MENU_DLSS=performance"), "{out}");
+        assert!(out.contains("DARNER_MENU_FRAMEGEN=2"), "{out}");
+        assert!(out.contains("DARNER_MENU_FG_TYPE=dlss"), "{out}");
+        assert!(out.contains("DARNER_AMBIENT=0.8"), "{out}");
+        assert!(!out.contains("DARNER_MENU_S_OUT"), "{out}");
+        assert!(!out.contains("DARNER_MENU_RES="), "{out}");
+    }
 
     /// The ten newest logs are kept whatever name they were written under,
     /// and other files are left alone.
