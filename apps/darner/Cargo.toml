@@ -7,9 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# AmericasLauncher / GTA launchers require `target\release\victory.exe` after Build.
-# Emitting it as a second bin (same main.rs) is what those UIs check for — a post-build
-# copy alone is skipped when the launcher runs plain `cargo build --release -p darner`.
+# AmericasLauncher checks for `target\release\victory.exe` after Build. List both
+# bins explicitly: a lone [[bin]] victory disables the default `darner` target.
+[[bin]]
+name = "darner"
+path = "src/main.rs"
+
 [[bin]]
 name = "victory"
 path = "src/main.rs"
