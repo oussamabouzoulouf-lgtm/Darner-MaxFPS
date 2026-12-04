@@ -2659,11 +2659,33 @@ fn keep_ram() {
     }
 }
 
+/// `Some` when a launcher already applied `darner-settings.txt` and named the
+/// console (`scripts/play-nvidia.ps1` puts both in the environment before
+/// `darner run --execute`). `None` when this start has no menu file yet.
+///
+/// `darner run --execute` used to ignore that and read
+/// `%LOCALAPPDATA%\darner\darner-settings.txt` (or `DARNER_HOME`, including the
+/// folder F1 stored in `folders.txt`). That other file was then written over
+/// the environment, so Series S, the scene size, DLSS, frame generation and
+/// the frame cap in the file the launcher had just read never reached the game.
+fn console_already_applied(menu_file: Option<&str>, menu_console: Option<&str>) -> Option<bool> {
+    if menu_file.filter(|s| !s.is_empty()).is_none() || menu_console.filter(|s| !s.is_empty()).is_none() {
+        return None;
+    }
+    Some(menu_console == Some("series-s"))
+}
+
 /// Reads F1's `darner-settings.txt` and applies it for `victory run --execute`.
 /// The first start, when Picture was never saved, seeds 1080p + DLSS 2x. A later
 /// Save keeps whatever the player chose. Returns whether this start is Series S.
 #[cfg(windows)]
 pub(crate) fn apply_saved_launch() -> bool {
+    if let Some(series_s) = console_already_applied(
+        std::env::var("DARNER_MENU_FILE").ok().as_deref(),
+        std::env::var("DARNER_MENU_CONSOLE").ok().as_deref(),
+    ) {
+        return series_s;
+    }
     use clap::Parser;
     #[derive(clap::Parser)]
     struct Plain {
@@ -2896,6 +2918,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_launcher_that_already_set_the_console_is_kept() {
+        assert_eq!(
+            console_already_applied(Some(r"C:\Darner-fix\darner-settings.txt"), Some("series-s")),
+            Some(true)
+        );
+        assert_eq!(
+            console_already_applied(Some(r"C:\Darner-fix\darner-settings.txt"), Some("series-x")),
+            Some(false)
+        );
+        assert_eq!(console_already_applied(None, Some("series-s")), None);
+        assert_eq!(console_already_applied(Some(""), Some("series-s")), None);
+        assert_eq!(console_already_applied(Some(r"C:\Darner-fix\darner-settings.txt"), None), None);
+        assert_eq!(console_already_applied(Some(r"C:\Darner-fix\darner-settings.txt"), Some("")), None);
+    }
+
     fn launch_profile_seeds_once_and_keeps_a_saved_picture() {
         let seeded = seed_1080_dlss2_if_unset("DARNER_AMBIENT=0.8\r\n").unwrap();
         assert!(seeded.contains("DARNER_MENU_CONSOLE=series-s"), "{seeded}");

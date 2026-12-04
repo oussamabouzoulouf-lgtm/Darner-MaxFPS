@@ -113,6 +113,17 @@ if ($menu.Contains('DARNER_MENU_CONSOLE')) { $SeriesS = $menu['DARNER_MENU_CONSO
 if ($menu['DARNER_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['DARNER_MENU_RES'] }
 $hasSavedDlss = $menu['DARNER_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance'
 if ($hasSavedDlss) { $Dlss = $menu['DARNER_MENU_DLSS'] }
+# Series S scene size is the DLSS mode (play.rs S_SIZES): 720 quality, 626 balanced, 540 performance,
+# 360 ultra performance. F1 saves the height as DARNER_MENU_S_RES. Reading DARNER_MENU_DLSS only left
+# a saved 960x540 at Quality, so the game kept drawing 1280x720.
+if ($SeriesS -and $Dlss -ne 'off') {
+    switch ($menu['DARNER_MENU_S_RES']) {
+        '720' { $Dlss = 'quality' }
+        '626' { $Dlss = 'balanced' }
+        '540' { $Dlss = 'performance' }
+        '360' { $Dlss = 'ultraperformance' }
+    }
+}
 $timesWanted = $FrameGenX
 if ($menu.Contains('DARNER_MENU_FRAMEGEN')) {
     # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
@@ -340,6 +351,11 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 $settings.DARNER_MENU_CONSOLE = $console
 $settings.DARNER_MENU_RES = $Res
 $settings.DARNER_MENU_DLSS = if ($hasSavedDlss -or $settings.DARNER_DLSS -eq '1') { $Dlss } else { 'off' }
+# -More's DARNER_DLSS_MODE is the mode this start asked for. The menu row has to name it too:
+# darner.exe reads the row back out of darner-settings.txt and would put the old mode over -More.
+if ($settings.ContainsKey('DARNER_DLSS_MODE') -and $settings['DARNER_DLSS_MODE']) {
+    $settings.DARNER_MENU_DLSS = [string]$settings['DARNER_DLSS_MODE']
+}
 # F1's Series S PICTURE SIZE, as darner.exe play does it (play.rs `s_output_switches`): a larger output only
 # with DLSS on, and the saved choice handed back to F1. Left out here, it never reached the game and F1
 # showed 1920x1080 again after a restart (#22). A switch the settings file or -More names wins.
@@ -368,11 +384,94 @@ $settings.DARNER_MENU_FRAMEGEN = if ($settings.DARNER_FRAMEGEN -eq '1' -or $sett
 $settings.DARNER_MENU_FG_TYPE = $FgType
 $settings.DARNER_MENU_RT = if ($settings.DARNER_HW_RT -eq '1') { 'hardware' } elseif ($settings.DARNER_BVH_BUILDER -eq '1') { 'software' } else { 'off' }
 $settings.DARNER_MENU_FPS = [string]$fpsWanted
+# F1's Series S resolution row, matched to the DLSS mode above (play.rs S_SIZES).
+$sceneHeight = @{ quality = '720'; balanced = '626'; performance = '540'; ultraperformance = '360' }
+if ($SeriesS -and $sceneHeight.ContainsKey([string]$settings.DARNER_MENU_DLSS)) {
+    $settings.DARNER_MENU_S_RES = $sceneHeight[[string]$settings.DARNER_MENU_DLSS]
+}
+# A Series X line left in the file (DARNER_NATIVE_1440P=1) makes Series S render into the 1440p
+# output. The game's 1920x1080 stays unless PICTURE SIZE asked for 1440 or 4k.
+if ($SeriesS -and $settings.DARNER_MENU_S_OUT -notin '1440', '4k') {
+    foreach ($k in 'DARNER_NATIVE_1440P', 'DARNER_RENDER_1080P', 'DARNER_NATIVE_SIZE') { $settings.Remove($k) }
+}
 $settings.DARNER_MENU_FILE = $menuFile
 $settings.DARNER_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.DARNER_MENU_CWD = $PWD.ProviderPath
 $settings.DARNER_MENU_ARGS = "-Exe `$env:DARNER_MENU_EXE -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })$(if ($FixedStep) { ' -FixedStep' })" +
     $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
+
+# darner.exe run --execute does not keep this script's environment. It reads darner-settings.txt
+# again, from %LOCALAPPDATA%\darner, or from DARNER_HOME, including the folder F1 stored in
+# folders.txt, and writes that over every switch. The repository's darner-settings.txt, which
+# this script reads when DARNER_HOME is unset, was not that file: Series S, the scene size, DLSS,
+# frame generation and the frame cap saved there never reached the game. Copy the picture, and
+# what -More set, into every file that exe might open.
+function Update-DarnerSettingsFile([string]$Path, $Rows) {
+    if (-not $Path) { return }
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $lines = @()
+    if (Test-Path -LiteralPath $Path) { $lines = @(Get-Content -LiteralPath $Path) }
+    $seen = @{}
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $lines) {
+        if ($line -match '^\s*(DARNER_[A-Z0-9_]+)\s*=') {
+            $k = $Matches[1]
+            if ($Rows.ContainsKey($k)) {
+                if ($seen.ContainsKey($k)) { continue }
+                $seen[$k] = $true
+                [void]$out.Add("$k=$($Rows[$k])")
+                continue
+            }
+        }
+        [void]$out.Add(($line -replace "`r$", ''))
+    }
+    foreach ($k in @($Rows.Keys)) {
+        if (-not $seen.ContainsKey($k)) { [void]$out.Add("$k=$($Rows[$k])") }
+    }
+    $text = (@($out.ToArray()) -join "`r`n")
+    if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += "`r`n" }
+    [System.IO.File]::WriteAllText($Path, $text, (New-Object System.Text.UTF8Encoding $false))
+}
+$picture = @{}
+foreach ($k in 'DARNER_MENU_CONSOLE', 'DARNER_MENU_RES', 'DARNER_MENU_DLSS', 'DARNER_MENU_S_RES', 'DARNER_MENU_S_OUT', 'DARNER_MENU_FRAMEGEN', 'DARNER_MENU_FG_TYPE', 'DARNER_MENU_FPS', 'DARNER_MENU_RT') {
+    if ($settings.ContainsKey($k)) { $picture[$k] = [string]$settings[$k] }
+}
+if ($SeriesS -and $settings.DARNER_MENU_S_OUT -notin '1440', '4k') {
+    $picture['DARNER_MENU_S_OUT'] = ''
+    foreach ($k in 'DARNER_NATIVE_1440P', 'DARNER_RENDER_1080P', 'DARNER_NATIVE_SIZE') { $picture[$k] = '' }
+}
+# ULTRA forces Series S and 960x540 and drops other rows. A stale ULTRA=1 in the file darner.exe
+# reads would discard the picture this start just resolved. Leave it when this file asked for it.
+if ($menu['DARNER_MENU_PRESET'] -ne 'ultra' -and $menu['DARNER_MENU_ULTRA'] -ne '1') {
+    $picture['DARNER_MENU_PRESET'] = 'custom'
+    $picture['DARNER_MENU_ULTRA'] = '0'
+}
+foreach ($k in @($moreSettings.Keys)) {
+    if ($k -like 'DARNER_MENU_*') { continue }
+    $picture[$k] = [string]$moreSettings[$k]
+}
+$targets = New-Object System.Collections.Generic.List[string]
+foreach ($p in @($menuFile, (Join-Path $env:LOCALAPPDATA 'darner\darner-settings.txt'))) {
+    if ($p) { [void]$targets.Add([string]$p) }
+}
+if ($env:DARNER_HOME) { [void]$targets.Add((Join-Path $env:DARNER_HOME 'darner-settings.txt')) }
+$foldersFile = Join-Path $env:LOCALAPPDATA 'darner\folders.txt'
+if (Test-Path -LiteralPath $foldersFile) {
+    foreach ($line in @(Get-Content -LiteralPath $foldersFile)) {
+        if ($line -match '^\s*DARNER_HOME\s*=(.*)$' -and $Matches[1].Trim()) {
+            [void]$targets.Add((Join-Path $Matches[1].Trim() 'darner-settings.txt'))
+        }
+    }
+}
+$written = @{}
+foreach ($p in $targets) {
+    try { $full = [System.IO.Path]::GetFullPath($p) } catch { $full = $p }
+    if ($written.ContainsKey($full)) { continue }
+    $written[$full] = $true
+    Update-DarnerSettingsFile $full $picture
+    Write-Host ("settings: {0} -> console={1} dlss={2} scene={3} framegen={4} fps={5}" -f $full, $settings.DARNER_MENU_CONSOLE, $settings.DARNER_MENU_DLSS, $settings.DARNER_MENU_S_RES, $settings.DARNER_MENU_FRAMEGEN, $settings.DARNER_MENU_FPS)
+}
 
 $darner = Join-Path $repo "target\$Build\darner.exe"
 if (-not (Test-Path $darner)) {
@@ -454,7 +553,11 @@ $paths = 'DARNER_MENU_PAD', 'DARNER_HOME', 'DARNER_ADAPTER', 'DARNER_CONFIG', 'D
 Get-ChildItem Env:DARNER_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 # Play mode's defaults that are part of the shader translation key (apps\darner\src\play.rs): without them
 # a cache made by `darner preload` is never hit and every shader is translated again in play (#4067).
-foreach ($k in 'DARNER_BVH_MISS', 'DARNER_NAN_SCRUB', 'DARNER_SAMPLED_MARKS') { if (-not $settings.ContainsKey($k)) { $settings[$k] = '1' } }
+# Sampled marks stay 0, as play.rs sets them: 1 puts a branch and an atomic on every heap sample
+# (839 of 1231 shaders in one frame) and cost about 10 ms of an RTX 3090's frame. 1 here also
+# missed that cache.
+foreach ($k in 'DARNER_BVH_MISS', 'DARNER_NAN_SCRUB') { if (-not $settings.ContainsKey($k)) { $settings[$k] = '1' } }
+if (-not $settings.ContainsKey('DARNER_SAMPLED_MARKS')) { $settings['DARNER_SAMPLED_MARKS'] = '0' }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 $logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null

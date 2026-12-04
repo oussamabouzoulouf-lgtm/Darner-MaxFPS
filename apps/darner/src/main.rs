@@ -914,6 +914,8 @@ fn main() -> Result<()> {
             play::load_mods();
             // AmericasLauncher starts `run --execute` without reading F1's file.
             // Apply darner-settings.txt here, and use the console that file saved.
+            // play-nvidia.ps1 already did that, and named the file in DARNER_MENU_FILE:
+            // apply_saved_launch keeps that console instead of reading a second file.
             #[cfg(windows)]
             let console = if execute {
                 if play::apply_saved_launch() { Console::SeriesS } else { Console::SeriesX }

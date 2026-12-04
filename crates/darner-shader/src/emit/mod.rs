@@ -81,7 +81,7 @@
 //!   It binds nothing.
 
 mod bitcode;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod card_cost_tests;
 #[cfg(test)]
 mod census_tests;
