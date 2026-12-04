@@ -123,24 +123,16 @@ const SETTINGS: &[(&str, &str)] = &[
     // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
     // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
     // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
-    // Mode 1 stays off: with it, distant trees flickered (2026-12-02). Mode 2 is the one that
-    // does not publish those submissions.
-    ("DARNER_SUBMIT_SPLIT", "2"),
+    // Mode 1 stays off: with it, distant trees flickered (2026-12-02). Mode 2, with the
+    // write-watch asking without reset (DARNER_ASK_FAST), the refresh sift
+    // (DARNER_REFRESH_ADD_SIFT), the sweep on its own thread (DARNER_SWEEP_OFF_THREAD)
+    // and texture-to-texture alias copies (DARNER_ALIAS_DIRECT) were play defaults from
+    // 2026-12-04 and are off again: with them textures flickered and native fps stayed under
+    // 30 on an RTX 5070 at Series S 1080p DLSS Performance (2026-12-04, the player's run).
+    // Each is still `--set` to 1 (SUBMIT_SPLIT to 2) for measuring.
+    // ("DARNER_SUBMIT_SPLIT", "2"),
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_OFF_LINE", "1"),
-    // The submitting thread asks which pages were written without the reset interrupt, and a
-    // helper resets behind it. A call that found pages cost 70-105 us downtown with the reset
-    // and makes no round of interrupts without it; the journal still names every write.
-    ("DARNER_ASK_FAST", "1"),
-    // A refresh the journal says copies nothing is left out as it is queued. The flush would
-    // give the same answer: only notes arrive between the two, and a refresh that must see
-    // one of ours is done before that write.
-    ("DARNER_REFRESH_ADD_SIFT", "1"),
-    // The sweep of idle copies runs on its own thread, off the one a frame waits for.
-    ("DARNER_SWEEP_OFF_THREAD", "1"),
-    // Alias copies between R32 and R9G9B9E5 go texture to texture. A play run did 81 of them
-    // a frame, two copies and two barriers each, 8.4 ms of the card; one copy lands the same bits.
-    ("DARNER_ALIAS_DIRECT", "1"),
     // The XMA decoder above the card's helper threads. At their level a loaded submission
     // emptied a voice's ring and the sound stuttered (#1970).
     ("DARNER_XMA_PRIORITY", "2"),
@@ -233,17 +225,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // had room, and the next use uploaded them again. A card that must stay under a line
     // sets the MB itself. Unlike DARNER_TEXTURE_BUDGET_MB this never refuses a new copy.
     ("DARNER_TEXTURE_SOFT_MB", "0"),
-    // While driving, a scene asks for about a thousand 64 KiB buffers a second. One made
-    // in the frame costs about 0.8 ms, and the frames over 100 ms came with 35 of them a
-    // second against 6 when the store had some (ahead.rs, an RTX 5090). The store keeps
-    // 1024 after the logos, its refill thread sits below the frame, and it stops refilling
-    // the card past 70 % of the budget, so a drive through a new block makes them in the
-    // frame. 4096 is four seconds of that stream (256 MB). The refill stays at normal
-    // priority, and it keeps filling until 85 % so it does not stop while the card is
-    // still under the texture line.
+    // While driving, a scene asks for about a thousand 64 KiB buffers a second, and one made
+    // in the frame costs about 0.8 ms (ahead.rs). The store keeps more of them (4096, 256 MB),
+    // but its refill stays below normal priority and stops at 70 % of the card: at normal
+    // priority beside the title and up to 85 % it took texture room and CPU from the frame
+    // while the sound stuttered (2026-12-04, RTX 5070).
     ("DARNER_BUFFERS_KEPT", "4096"),
-    ("DARNER_AHEAD_NORMAL", "1"),
-    ("DARNER_AHEAD_CARD_PCT", "85"),
     ("DARNER_LAZY_COMPARE_MB", "64"),
     ("DARNER_LAZY_NARROW", "1"),
     ("DARNER_TABLE_SAME", "1"),
