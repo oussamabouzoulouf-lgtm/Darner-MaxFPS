@@ -3102,7 +3102,16 @@ impl Menu {
             // and a launcher's path with one broke the quoted command (#563).
             Some(_) => ("$env:DARNER_MENU_PLAY".to_owned(), get("DARNER_MENU_ARGS")),
             None => {
-                let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
+                // Custom launchers start victory.exe / darner.exe with no DARNER_MENU_PLAY.
+                // Restart that same binary so Save And Restart comes back with the file just saved.
+                let exe = std::env::current_exe().ok();
+                let runner = exe.as_ref().is_some_and(|p| {
+                    p.file_stem().and_then(|n| n.to_str()).is_some_and(|n| {
+                        let n = n.to_ascii_lowercase();
+                        n == "darner" || n == "victory"
+                    })
+                });
+                let Some(exe) = exe.filter(|_| own_command || runner) else {
                     self.note = "menu.notice.restart_manually".to_owned();
                     return;
                 };

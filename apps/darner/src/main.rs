@@ -912,12 +912,11 @@ fn main() -> Result<()> {
             // The mods folder is every path's, not only play's: a script that runs the
             // title directly loads the same DLLs.
             play::load_mods();
-            // AmericasLauncher starts `run --execute` on Series X. This fork launches a
-            // 1920x1080 picture with DLSS 2x (Performance + frame generation 2X).
+            // AmericasLauncher starts `run --execute` without reading F1's file.
+            // Apply darner-settings.txt here, and use the console that file saved.
             #[cfg(windows)]
             let console = if execute {
-                play::apply_1080_dlss2();
-                Console::SeriesS
+                if play::apply_saved_launch() { Console::SeriesS } else { Console::SeriesX }
             } else {
                 console
             };
