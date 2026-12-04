@@ -233,6 +233,17 @@ const SETTINGS: &[(&str, &str)] = &[
     // had room, and the next use uploaded them again. A card that must stay under a line
     // sets the MB itself. Unlike DARNER_TEXTURE_BUDGET_MB this never refuses a new copy.
     ("DARNER_TEXTURE_SOFT_MB", "0"),
+    // While driving, a scene asks for about a thousand 64 KiB buffers a second. One made
+    // in the frame costs about 0.8 ms, and the frames over 100 ms came with 35 of them a
+    // second against 6 when the store had some (ahead.rs, an RTX 5090). The store keeps
+    // 1024 after the logos, its refill thread sits below the frame, and it stops refilling
+    // the card past 70 % of the budget, so a drive through a new block makes them in the
+    // frame. 4096 is four seconds of that stream (256 MB). The refill stays at normal
+    // priority, and it keeps filling until 85 % so it does not stop while the card is
+    // still under the texture line.
+    ("DARNER_BUFFERS_KEPT", "4096"),
+    ("DARNER_AHEAD_NORMAL", "1"),
+    ("DARNER_AHEAD_CARD_PCT", "85"),
     ("DARNER_LAZY_COMPARE_MB", "64"),
     ("DARNER_LAZY_NARROW", "1"),
     ("DARNER_TABLE_SAME", "1"),
