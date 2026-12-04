@@ -1222,15 +1222,30 @@ fn only_shown_changes(mut done: crate::rig::Written) -> crate::rig::Written {
     done
 }
 
-/// `text` in the box's letters: upper case, `;` as `,`, and anything the font lacks as a space.
+/// `text` in the box's letters: upper case, `;` as `,`, and anything the face lacks as a space.
+/// French letters and the apostrophe stay: the menu is drawn with Bahnschrift, which has them.
 fn drawn_text(text: &str) -> String {
-    text.chars()
-        .map(|c| match c.to_ascii_uppercase() {
-            ';' => ',',
-            c if c.is_ascii_alphanumeric() || "./%-><*:_=()+,!? ".contains(c) => c,
-            _ => ' ',
-        })
-        .collect()
+    let mut out = String::new();
+    for c in text.chars() {
+        if c == ';' {
+            out.push(',');
+            continue;
+        }
+        let mut kept = true;
+        let upper: String = c.to_uppercase().collect();
+        for up in upper.chars() {
+            if !(up.is_alphanumeric() || "./%-><*:_=()+,!? '".contains(up)) {
+                kept = false;
+                break;
+            }
+        }
+        if kept && !upper.is_empty() {
+            out.push_str(&upper);
+        } else {
+            out.push(' ');
+        }
+    }
+    out
 }
 
 /// The read-only line under AUTO-DETECT: whether the settings are still as auto-detect set
@@ -1943,7 +1958,7 @@ fn cased(text: &str, title: bool) -> String {
     let mut start_of_sentence = true;
     let mut i = 0;
     while i < chars.len() {
-        if !chars[i].is_ascii_alphabetic() {
+        if !chars[i].is_alphabetic() {
             if (chars[i] == '.' || chars[i] == ':') && !chars.get(i + 1).is_some_and(char::is_ascii_alphanumeric) {
                 start_of_sentence = true;
             } else if chars[i].is_ascii_digit() {
@@ -1954,27 +1969,37 @@ fn cased(text: &str, title: bool) -> String {
             continue;
         }
         let begin = i;
-        while i < chars.len() && chars[i].is_ascii_alphabetic() {
+        while i < chars.len() && chars[i].is_alphabetic() {
             i += 1;
         }
         let word: String = chars[begin..i].iter().collect();
+        let ascii = word.is_ascii();
         let after_digit = begin > 0 && chars[begin - 1].is_ascii_digit();
         let before_digit = chars.get(i).is_some_and(char::is_ascii_digit);
-        let upper = word.to_ascii_uppercase();
-        // A name (darner.exe), or the end of a word after an apostrophe (STEP'S, DON'T).
+        let upper = if ascii { word.to_ascii_uppercase() } else { word.chars().flat_map(char::to_uppercase).collect() };
+        let lower = |w: &str| -> String {
+            if w.is_ascii() { w.to_ascii_lowercase() } else { w.chars().flat_map(char::to_lowercase).collect() }
+        };
+        // A name (darner.exe), or the end of a word after an apostrophe (STEP'S, DON'T, D'IMAGES).
         let in_a_name = begin > 0 && matches!(chars[begin - 1], '.' | '\'');
         let shown = if in_a_name {
-            word.to_ascii_lowercase()
+            lower(&word)
         } else if after_digit {
-            if upper == "K" || upper == "GB" || upper == "MB" || upper == "KB" { upper } else { word.to_ascii_lowercase() }
+            if upper == "K" || upper == "GB" || upper == "MB" || upper == "KB" { upper } else { lower(&word) }
         } else if before_digit || CAPITALS.contains(&upper.as_str()) || (word.len() == 1 && (title || upper != "A")) {
             upper
         } else if title || start_of_sentence {
-            let mut w = word.to_ascii_lowercase();
-            w[..1].make_ascii_uppercase();
-            w
+            if ascii {
+                let mut w = word.to_ascii_lowercase();
+                w[..1].make_ascii_uppercase();
+                w
+            } else {
+                let mut letters = word.chars();
+                let first = letters.next().expect("a word");
+                first.to_uppercase().chain(letters.flat_map(char::to_lowercase)).collect()
+            }
         } else {
-            word.to_ascii_lowercase()
+            lower(&word)
         };
         out.push_str(&shown);
         start_of_sentence = false;
@@ -4408,7 +4433,8 @@ mod tests {
 
     #[test]
     fn drawn_text_keeps_the_fonts_letters() {
-        assert_eq!(drawn_text("a; b'c"), "A, B C");
+        assert_eq!(drawn_text("a; b'c"), "A, B'C");
+        assert_eq!(drawn_text("résolution"), "RÉSOLUTION");
     }
 
     /// The read-only line: never run, all still auto, or how many the player changed.
@@ -6103,6 +6129,9 @@ mod tests {
         assert_eq!(sentence("SAVED TO BINDINGS.INI AND USED"), "Saved to bindings.ini and used");
         assert_eq!(nice("RT (SHOOT, ACCELERATE)"), "RT (Shoot, Accelerate)");
         assert_eq!(sentence("INTERFACE. 0% IS OFF"), "Interface. 0% is off");
+        assert_eq!(nice("RÉSOLUTION"), "Résolution");
+        assert_eq!(nice("GÉNÉRATION D'IMAGES"), "Génération D'images");
+        assert_eq!(sentence("LIMITE : VOTRE PROCESSEUR"), "Limite : Votre processeur");
     }
 
     /// A key held down makes one press as it goes down; an arrow held makes another after
