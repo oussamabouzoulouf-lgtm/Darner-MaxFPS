@@ -2773,6 +2773,97 @@ pub(crate) fn apply_execute_env(series_s: bool) {
             }
         }
     }
+    // Mouse look (360°): custom launchers never flip F1's MOUSE AND KEYBOARD row.
+    // Without MNK the title sees pad-only look; without warp/capture the cursor hits
+    // the window edge and turning stops. Player / settings-file values stay as set.
+    ensure_mnk_for_execute();
+    // Keep a chunk of the working set in RAM on PCs that have room, so Windows does
+    // not page the title out during cutscene streaming (half-speed freezes). No
+    // visual change. Skipped when DARNER_RAM_TRIM is on or the player already set it.
+    suggest_keep_ram();
+    keep_ram();
+}
+
+/// Turns on mouse+keyboard look for `run --execute` when the player has not chosen yet.
+#[cfg(windows)]
+fn ensure_mnk_for_execute() {
+    // SAFETY: still on the start path before other threads.
+    unsafe {
+        if std::env::var_os("DARNER_MNK").is_none() {
+            std::env::set_var("DARNER_MNK", "1");
+        }
+        if std::env::var_os("DARNER_MOUSE_CAPTURE").is_none() {
+            std::env::set_var("DARNER_MOUSE_CAPTURE", "1");
+        }
+        // Held look without warp stops at the window edge (play-nvidia.ps1 says the same).
+        if std::env::var_os("DARNER_MOUSE_WARP").is_none() {
+            std::env::set_var("DARNER_MOUSE_WARP", "1");
+        }
+    }
+    if std::env::var_os("DARNER_MNK").is_none_or(|v| v != "1") {
+        return;
+    }
+    let Ok(home_dir) = home() else { return };
+    if std::env::var_os("DARNER_MNK_BINDINGS").is_none() {
+        let file = home_dir.join("bindings.ini");
+        let _ = default_bindings(&file);
+        if file.is_file() {
+            eprintln!("mouse/keyboard on: keys and sensitivity in {}", file.display());
+            eprintln!("mouse look: click the game window once to capture the cursor, then move to turn");
+            // SAFETY: as above.
+            unsafe {
+                std::env::set_var("DARNER_MNK_BINDINGS", &file);
+            }
+        }
+    }
+    // Persist so F1 shows MOUSE AND KEYBOARD as on for the next save.
+    let settings = home_dir.join("darner-settings.txt");
+    if let Ok(text) = std::fs::read_to_string(&settings) {
+        let has_mnk = text.lines().any(|l| {
+            l.trim_start().starts_with("DARNER_MNK=")
+                || l.trim_start().starts_with("DARNER_MOUSE_CAPTURE=")
+                || l.trim_start().starts_with("DARNER_MOUSE_WARP=")
+        });
+        if !has_mnk {
+            let mut out = text;
+            if !out.is_empty() && !out.ends_with(['\n', '\r']) {
+                out.push_str("\r\n");
+            }
+            out.push_str("DARNER_MNK=1\r\nDARNER_MOUSE_CAPTURE=1\r\nDARNER_MOUSE_WARP=1\r\n");
+            let _ = write_whole(&settings, &out);
+        }
+    } else if !settings.is_file() {
+        let _ = write_whole(
+            &settings,
+            "DARNER_MNK=1\r\nDARNER_MOUSE_CAPTURE=1\r\nDARNER_MOUSE_WARP=1\r\n",
+        );
+    }
+}
+
+/// Picks a conservative `DARNER_KEEP_RAM_GB` from the PC's RAM when unset: enough to
+/// stop cutscene paging freezes, small enough that Windows usually accepts it.
+#[cfg(windows)]
+fn suggest_keep_ram() {
+    if std::env::var_os("DARNER_KEEP_RAM_GB").is_some() {
+        return;
+    }
+    if std::env::var("DARNER_RAM_TRIM").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "whole" | "soft")) {
+        return;
+    }
+    let Some(pc) = pc_ram_gb() else { return };
+    // Leave headroom for Windows and the GPU driver; these floors are from the
+    // keep_ram note (32 GB PCs paging the title from 15 GB down to 2 GB).
+    let keep = match pc {
+        32.. => 12u64,
+        24.. => 8,
+        16.. => 4,
+        _ => return,
+    };
+    // SAFETY: start path, before other threads.
+    unsafe {
+        std::env::set_var("DARNER_KEEP_RAM_GB", keep.to_string());
+    }
+    eprintln!("Memory: keeping at least {keep} GB in RAM on this {pc} GB PC (cutscene anti-page; set DARNER_KEEP_RAM_GB=0 to skip)");
 }
 
 /// First-start / empty-cache shader preload for `darner run … --execute` (custom launchers).

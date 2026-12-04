@@ -11,8 +11,12 @@ Based on official TrustNo1/Darner. **No resolution / texture / lighting cuts.**
 | `run --execute` applies play performance defaults + DLSS | Custom launchers no longer start “naked” | None |
 | `run --execute` runs the same first-start / empty-cache shader preload window as `darner play` | Stops mid-game shader compiles (7 fps freezes) | None |
 | Emits `victory.exe` beside `darner.exe` | GTA launchers that look for `victory.exe` succeed | None |
+| `run --execute` enables MNK + mouse capture/warp + `bindings.ini` | Mouse look 360° works without opening F1 first | None |
+| Auto `DARNER_KEEP_RAM_GB` on 16+ GB PCs | Cuts cutscene freezes from Windows paging the title out | None |
 
-F1 defaults, ULTRA PERFORMANCE preset, DLSS, textures, and ambient are **unchanged** from upstream. Use the stock `Play-Darner.cmd` / `PLAY_FRAMEGEN.cmd` for the launcher.
+F1 defaults, ULTRA PERFORMANCE preset, DLSS, textures, and ambient are **unchanged** from upstream unless noted. Use the stock `Play-Darner.cmd` / `PLAY_FRAMEGEN.cmd` for the launcher.
+
+**Mouse look:** click once in the game window to capture the cursor, then move to turn. F1 → CONTROLS → MOUSE AND KEYBOARD must stay ON.
 
 ## First launch after Update Source
 

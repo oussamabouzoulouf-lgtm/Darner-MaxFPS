@@ -43,6 +43,10 @@ if not defined DARNER_UPLOAD_AHEAD set "DARNER_UPLOAD_AHEAD=1"
 if not defined DARNER_LEVELS_ON_DEMAND set "DARNER_LEVELS_ON_DEMAND=1"
 if not defined DARNER_CARD_BUFFERS_MIN_KB set "DARNER_CARD_BUFFERS_MIN_KB=64"
 if not defined DARNER_PIPELINE_BOOK set "DARNER_PIPELINE_BOOK=1"
+rem Mouse look (360): MNK + capture + warp so the cursor does not stop at the window edge.
+if not defined DARNER_MNK set "DARNER_MNK=1"
+if not defined DARNER_MOUSE_CAPTURE set "DARNER_MOUSE_CAPTURE=1"
+if not defined DARNER_MOUSE_WARP set "DARNER_MOUSE_WARP=1"
 if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=info"
 "%runner%" run "%DARNER_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
 exit /b %errorlevel%
