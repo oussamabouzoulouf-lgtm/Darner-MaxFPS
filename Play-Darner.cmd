@@ -22,8 +22,9 @@ if not exist "%runner%" (
 )
 rem First exe / empty pipeline cache: `run --execute` opens the preload window itself.
 if not defined DARNER_AMBIENT_AIR set "DARNER_AMBIENT_AIR=1.5"
-if not defined DARNER_CACHE_DIR if defined DARNER_HOME set "DARNER_CACHE_DIR=%DARNER_HOME%\cache-pareto"
-if not defined DARNER_CACHE_DIR set "DARNER_CACHE_DIR=%LOCALAPPDATA%\Darner\cache-pareto"
+if not defined DARNER_HOME set "DARNER_HOME=%LOCALAPPDATA%\darner"
+if not defined DARNER_CACHE_DIR set "DARNER_CACHE_DIR=%DARNER_HOME%\cache-pareto"
+if not exist "%DARNER_HOME%\logs" mkdir "%DARNER_HOME%\logs" 2>nul
 if not defined DARNER_TEXTURE_NO_WAIT set "DARNER_TEXTURE_NO_WAIT=1"
 if not defined DARNER_RELAY set "DARNER_RELAY=2"
 if not defined DARNER_WIDE_BACK set "DARNER_WIDE_BACK=1"

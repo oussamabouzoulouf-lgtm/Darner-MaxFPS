@@ -2746,28 +2746,14 @@ pub(crate) fn apply_execute_env(series_s: bool) {
             }
         }
     }
-    if let Some(home_dir) = home_dir.as_ref() {
-        if std::env::var_os("DARNER_LOG_FILE").is_none()
-            && let Ok(log) = log_file(&home_dir.join("logs"))
-        {
-            let header = format!(
-                "# run --execute console={} build={}\n",
-                if series_s { "series-s" } else { "series-x" },
-                darner_hle::start_notice::BUILD
-            );
-            let _ = std::fs::write(&log, header);
-            eprintln!("Log: {}", log.display());
-            // SAFETY: as above.
-            unsafe {
-                std::env::set_var("DARNER_LOG_FILE", &log);
-            }
-        }
-        if std::env::var_os("DARNER_MENU_FILE").is_none() {
-            let menu_file = home_dir.join("darner-settings.txt");
-            // SAFETY: as above.
-            unsafe {
-                std::env::set_var("DARNER_MENU_FILE", &menu_file);
-            }
+    ensure_execute_log(series_s, home_dir.as_deref(), &here);
+    if let Some(home_dir) = home_dir.as_ref()
+        && std::env::var_os("DARNER_MENU_FILE").is_none()
+    {
+        let menu_file = home_dir.join("darner-settings.txt");
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var("DARNER_MENU_FILE", &menu_file);
         }
     }
     // Mouse look (360°): custom launchers never flip F1's MOUSE AND KEYBOARD row.
@@ -2779,6 +2765,59 @@ pub(crate) fn apply_execute_env(series_s: bool) {
     // visual change. Skipped when DARNER_RAM_TRIM is on or the player already set it.
     suggest_keep_ram();
     keep_ram();
+}
+
+/// Always opens a play log for `run --execute` (custom launchers hide the console, so
+/// players often never see the `Log:` line). Tries home\logs, then beside the exe, then
+/// LocalLow. Also writes `LAST-LOG.txt` in those folders with the absolute path.
+#[cfg(windows)]
+fn ensure_execute_log(series_s: bool, home_dir: Option<&Path>, here: &Path) {
+    if std::env::var_os("DARNER_LOG_FILE").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home_dir {
+        candidates.push(home.join("logs"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(local);
+        candidates.push(base.join("darner").join("logs"));
+        // Older launchers used capital Darner for the cache folder.
+        candidates.push(base.join("Darner").join("logs"));
+    }
+    if let Some(low) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(low).join("AppData").join("LocalLow").join("darner").join("logs"));
+    }
+    candidates.push(here.join("logs"));
+    candidates.push(here.join("darner-logs"));
+
+    let header = format!(
+        "# run --execute console={} build={}\n# Log folder created for custom launcher runs\n",
+        if series_s { "series-s" } else { "series-x" },
+        darner_hle::start_notice::BUILD
+    );
+    for dir in candidates {
+        let Ok(log) = log_file(&dir) else { continue };
+        if std::fs::write(&log, &header).is_err() {
+            continue;
+        }
+        let abs = std::path::absolute(&log).unwrap_or_else(|_| log.clone());
+        let pointer = format!("{}\r\n", abs.display());
+        let _ = std::fs::write(dir.join("LAST-LOG.txt"), &pointer);
+        if let Some(home) = home_dir {
+            let _ = std::fs::create_dir_all(home);
+            let _ = std::fs::write(home.join("LAST-LOG.txt"), &pointer);
+        }
+        let _ = std::fs::write(here.join("LAST-LOG.txt"), &pointer);
+        eprintln!("Log: {}", abs.display());
+        eprintln!("Log folder: {}", dir.display());
+        // SAFETY: start path, before other threads.
+        unsafe {
+            std::env::set_var("DARNER_LOG_FILE", &abs);
+        }
+        return;
+    }
+    eprintln!("Log: could not create a play log file (check write access under %%LOCALAPPDATA%%\\darner)");
 }
 
 /// Seeds `%LOCALAPPDATA%\darner\darner-settings.txt` with a no-framegen ~30 fps picture
