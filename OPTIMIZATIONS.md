@@ -22,6 +22,10 @@ Based on official TrustNo1/Darner. **No resolution / texture / lighting cuts.**
 | Ignores / scrubs stale `DARNER_STREAMLINE_DIR` without DLL | DLSS can find `%LOCALAPPDATA%\darner\nvidia-sdk` again | None |
 | Stronger `DARNER_KEEP_RAM_GB` (16 on 32 GB PCs) | Less cutscene paging when free RAM hit ~1.5 GB | None |
 | Without DLSS: force 1080→1440 scene | Avoids Series X 4K pixel load | Same as HIGH seed path |
+| `build-launcher.cmd` defaults to `--profile fast` | ~3 min vs 10+ min fat-LTO release | Same as play-nvidia.ps1; `build-launcher.cmd release` for fat LTO |
+| No second `victory` cargo bin (copy after build) | Avoids compiling/linking main.rs twice | Same `victory.exe` for GTA launchers |
+| `diag` profile uses thin LTO | Faster diagnostics builds | Diag / captures only, not the play FPS path |
+| `dev` debug = line-tables-only | Faster `cargo test` links | Backtraces still usable |
 
 F1 defaults, ULTRA PERFORMANCE preset, DLSS, textures, and ambient are **unchanged** from upstream unless noted. Use the stock `Play-Darner.cmd` / `PLAY_FRAMEGEN.cmd` for the launcher.
 

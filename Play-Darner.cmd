@@ -14,10 +14,13 @@ if not exist "%DARNER_GAME_DIR%\game_scarlett_master.exe" (
   exit /b 2
 )
 set "runner=%~dp0darner-3d-rtx-pareto-residency.exe"
+rem Prefer the fast profile (what build-launcher.cmd builds by default).
+if not exist "%runner%" set "runner=%~dp0target\fast\victory.exe"
+if not exist "%runner%" set "runner=%~dp0target\fast\darner.exe"
 if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" set "runner=%~dp0target\release\darner.exe"
 if not exist "%runner%" (
-  call :show_error "launcher.batch.runner_missing" "Extract the Windows release or run cargo build --release --locked -p darner."
+  call :show_error "launcher.batch.runner_missing" "Extract the Windows release or run build-launcher.cmd (profile fast)."
   exit /b 2
 )
 rem First exe / empty pipeline cache: `run --execute` opens the preload window itself.

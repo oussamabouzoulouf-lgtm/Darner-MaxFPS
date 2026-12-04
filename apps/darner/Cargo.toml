@@ -7,11 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# GTA launchers still look for the pre-rename binary name (`target\release\victory.exe`).
-# Keep `darner` (package default from `src/main.rs`) and also emit `victory`.
-[[bin]]
-name = "victory"
-path = "src/main.rs"
+# GTA launchers still look for `victory.exe`. Do not add a second [[bin]] for it:
+# that compiled and linked the same main.rs twice (fat LTO paid the link twice).
+# `build-launcher.cmd` copies `darner.exe` → `victory.exe` after the build instead.
 
 [dependencies]
 darner-core.workspace = true

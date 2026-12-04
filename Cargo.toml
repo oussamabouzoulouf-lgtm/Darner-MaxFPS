@@ -67,6 +67,11 @@ min_max = "allow"
 # this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"
 
+[profile.dev]
+# Full debuginfo on this workspace balloons link time for `cargo test` with no
+# gameplay benefit here. Line tables keep usable backtraces.
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 # Dependencies (hashing, parsing) are hot paths when chewing through
 # gigabytes of game data; keep them fast even in debug builds.
@@ -81,21 +86,19 @@ lto = "fat"
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p darner --features diagnostics`),
-# kept in its own folder so it does not evict the plain release build. Fat LTO
-# still optimises the program as one unit; several codegen units let the
-# compile before it use every core.
+# feature (`cargo build --locked --profile diag -p darner --features diagnostics`),
+# kept in its own folder so it does not evict the plain release build. Thin LTO
+# keeps cross-crate opts for captures/timelines without the fat-LTO link wall.
 [profile.diag]
 inherits = "release"
+lto = "thin"
 codegen-units = 16
 
 # The quick build (`cargo build --locked --profile fast -p darner`, and what
-# `scripts\play-nvidia.ps1` makes unless given `-Build release`): release code
-# generation without the one-unit optimisation, for testing and development.
-# On a 48-thread PC (2026-12-03) a full build took less than 3 mins, vs more
-# than 10 mins for a release build.
-# The rust developers are adamant that this is slower, but I didn't notice any
-# significant FPS drop
+# `scripts\play-nvidia.ps1` / `build-launcher.cmd` make unless asked for release):
+# release code generation without the one-unit optimisation, for playing and
+# development. On a 48-thread PC (2026-12-03) a full build took less than 3 mins,
+# vs more than 10 mins for a release build. No meaningful FPS drop was measured.
 [profile.fast]
 inherits = "release"
 lto = false

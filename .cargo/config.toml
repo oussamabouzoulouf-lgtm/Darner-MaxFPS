@@ -1,2 +1,4 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+# Day-to-day MaxFPS build (no fat LTO). Fat LTO: `cargo build --release -p darner`.
+build-darner = "build --locked --profile fast -p darner"
