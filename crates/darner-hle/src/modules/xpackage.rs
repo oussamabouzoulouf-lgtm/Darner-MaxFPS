@@ -364,10 +364,21 @@ extern "system" fn enumerate(
     S_OK
 }
 
-/// The user's locale (BCP-47, as "en-US"): the host user's.
+/// The locale given to the title (BCP-47, as "en-US" / "fr-FR"): speech, menus and
+/// **in-game subtitles**. `DARNER_GAME_LOCALE` wins when set (F1 > Display); else the
+/// host user's Windows locale. Empty / `auto` / `system` mean the host's.
 // shortcut: the console picks the one of the package's languages that best
 // matches the user's; the package's languages are not known here.
 pub fn user_locale() -> String {
+    if let Ok(asked) = std::env::var("DARNER_GAME_LOCALE") {
+        let asked = asked.trim();
+        if !asked.is_empty()
+            && !asked.eq_ignore_ascii_case("auto")
+            && !asked.eq_ignore_ascii_case("system")
+        {
+            return asked.replace('_', "-");
+        }
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
@@ -547,7 +558,27 @@ mod tests {
     }
 
     #[test]
+    fn game_locale_env_overrides_host_locale() {
+        // SAFETY: this test owns DARNER_GAME_LOCALE for its duration.
+        unsafe {
+            std::env::set_var("DARNER_GAME_LOCALE", "fr-FR");
+        }
+        assert_eq!(user_locale(), "fr-FR");
+        unsafe {
+            std::env::set_var("DARNER_GAME_LOCALE", "pt_BR");
+        }
+        assert_eq!(user_locale(), "pt-BR");
+        unsafe {
+            std::env::remove_var("DARNER_GAME_LOCALE");
+        }
+    }
+
+    #[test]
     fn locale_kind_chunks_and_write_stats_are_answered() {
+        // SAFETY: leave host locale path free of an override for this check.
+        unsafe {
+            std::env::remove_var("DARNER_GAME_LOCALE");
+        }
         let this: This = &OBJECT;
         type Locale = extern "system" fn(This, usize, *mut u8) -> HRESULT;
         let locale = method::<Locale>(&OBJECT, 0x58);

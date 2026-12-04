@@ -49,6 +49,8 @@ if not defined DARNER_MNK set "DARNER_MNK=1"
 if not defined DARNER_MOUSE_CAPTURE set "DARNER_MOUSE_CAPTURE=1"
 if not defined DARNER_MOUSE_WARP set "DARNER_MOUSE_WARP=1"
 if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=info"
+rem In-game subtitles / speech / menus (not the Darner F1 UI). Override in F1 > Display.
+if not defined DARNER_GAME_LOCALE set "DARNER_GAME_LOCALE=fr-FR"
 rem Prefer Series X + DLSS Quality from seeded settings (30 fps target). series-s here is only
 rem a fallback when darner-settings.txt has no console row yet.
 if not exist "%LOCALAPPDATA%\darner\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" if not exist "%~dp0nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" (

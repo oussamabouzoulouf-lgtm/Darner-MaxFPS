@@ -935,6 +935,21 @@ fn fetched_streamline(dir: &Path) -> bool {
 /// `nvidia-sdk`, or the files themselves).
 fn streamline_dir(here: &Path) -> Option<PathBuf> {
     let named = std::env::var_os("DARNER_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    // Stale user/system env often points at an old SDK path without sl.interposer.dll
+    // (logs: C:\dev\sdk\streamline-…); drop it so we can find a real install.
+    if let Some(dir) = named.as_ref()
+        && !has_streamline(dir)
+    {
+        eprintln!(
+            "DLSS: DARNER_STREAMLINE_DIR has no sl.interposer.dll ({}); ignoring it.",
+            dir.display()
+        );
+        // SAFETY: start path, before other threads read the environment.
+        unsafe {
+            std::env::remove_var("DARNER_STREAMLINE_DIR");
+        }
+    }
+    let named = std::env::var_os("DARNER_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     // Ours only once a fetch finished there; a folder of one's own may hold less (DLSS alone).
     let ours = nvidia_home().ok().map(|d| d.join("Streamline").join("bin").join("x64")).filter(|d| fetched_streamline(d));
     let beside = [here.join("nvidia-sdk").join("Streamline").join("bin").join("x64"), here.to_path_buf()];
@@ -2474,6 +2489,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             s.insert("DARNER_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
         }
     }
+    // In-game subtitles / speech: default French on this fork when the player left it unset.
+    if s.get("DARNER_GAME_LOCALE").is_none_or(|v| v.trim().is_empty()) {
+        s.insert("DARNER_GAME_LOCALE".to_owned(), "fr-FR".to_owned());
+        println!("Game language: fr-FR (in-game subtitles / speech). Change in F1 > Display.");
+    }
     // FSR 3 / PC FSR 4: AMD's files, asked for only where they would be used.
     if s.contains_key("DARNER_FSR_FRAMEGEN") || uses_pc_fsr {
         if fidelityfx_dir(&here, uses_pc_fsr).is_none() {
@@ -2760,11 +2780,47 @@ pub(crate) fn apply_execute_env(series_s: bool) {
     // Without MNK the title sees pad-only look; without warp/capture the cursor hits
     // the window edge and turning stops. Player / settings-file values stay as set.
     ensure_mnk_for_execute();
+    // In-game speech / menus / subtitles: default French for this fork when unset.
+    ensure_game_locale_for_execute(home_dir.as_deref());
     // Keep a chunk of the working set in RAM on PCs that have room, so Windows does
     // not page the title out during cutscene streaming (half-speed freezes). No
     // visual change. Skipped when DARNER_RAM_TRIM is on or the player already set it.
     suggest_keep_ram();
     keep_ram();
+}
+
+/// Hands the title `fr-FR` unless the player already set `DARNER_GAME_LOCALE` (F1 >
+/// Display > Game language). That is what drives in-game subtitles and speech, not
+/// Darner's own F1 UI language.
+#[cfg(windows)]
+fn ensure_game_locale_for_execute(home_dir: Option<&Path>) {
+    const KEY: &str = "DARNER_GAME_LOCALE";
+    const FR: &str = "fr-FR";
+    if std::env::var_os(KEY).is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    // SAFETY: start path before other threads.
+    unsafe {
+        std::env::set_var(KEY, FR);
+    }
+    eprintln!("Game language: {FR} (in-game subtitles / speech). Change in F1 > Display.");
+    let Some(home_dir) = home_dir else { return };
+    let settings = home_dir.join("darner-settings.txt");
+    let text = std::fs::read_to_string(&settings).unwrap_or_default();
+    let has_value = text.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix(&format!("{KEY}="))
+            .is_some_and(|v| !v.trim().is_empty())
+    });
+    if has_value {
+        return;
+    }
+    let mut out = text;
+    if !out.is_empty() && !out.ends_with(['\n', '\r']) {
+        out.push_str("\r\n");
+    }
+    out.push_str(&format!("{KEY}={FR}\r\n"));
+    let _ = write_whole(&settings, &out);
 }
 
 /// Always opens a play log for `run --execute` (custom launchers hide the console, so
