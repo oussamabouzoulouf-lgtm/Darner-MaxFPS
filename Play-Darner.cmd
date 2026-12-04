@@ -26,8 +26,16 @@ if not defined DARNER_HOME set "DARNER_HOME=%LOCALAPPDATA%\darner"
 if not defined DARNER_CACHE_DIR set "DARNER_CACHE_DIR=%DARNER_HOME%\cache-pareto"
 if not exist "%DARNER_HOME%\logs" mkdir "%DARNER_HOME%\logs" 2>nul
 if not defined DARNER_TEXTURE_NO_WAIT set "DARNER_TEXTURE_NO_WAIT=1"
-if not defined DARNER_RELAY set "DARNER_RELAY=2"
+rem Force relay stage 2 even if a custom launcher exported RELAY=1 (player log: stuck at 1).
+set "DARNER_RELAY=2"
 if not defined DARNER_WIDE_BACK set "DARNER_WIDE_BACK=1"
+if not defined DARNER_WINDOW_MAX set "DARNER_WINDOW_MAX=2560x1440"
+if not defined DARNER_PACK_SMALL set "DARNER_PACK_SMALL=1"
+rem Drop a stale Streamline path that has no DLL (logs pointed at C:\dev\sdk\streamline-...).
+if defined DARNER_STREAMLINE_DIR if not exist "%DARNER_STREAMLINE_DIR%\sl.interposer.dll" (
+  echo [!] Clearing bad DARNER_STREAMLINE_DIR=%DARNER_STREAMLINE_DIR%
+  set "DARNER_STREAMLINE_DIR="
+)
 if not defined DARNER_CARD_REHASH_RUNS set "DARNER_CARD_REHASH_RUNS=1"
 if not defined DARNER_JOIN_COPIES set "DARNER_JOIN_COPIES=1"
 if not defined DARNER_INDIRECT_WINDOW set "DARNER_INDIRECT_WINDOW=1"

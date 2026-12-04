@@ -119,13 +119,14 @@ const SETTINGS: &[(&str, &str)] = &[
     ("DARNER_ASK_JOIN_COST", "1"),
     // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("DARNER_PACK_SMALL", "1"),
+    // Tiny card hashes share one buffer (196 MB → ~4 MB). Re-enabled for MaxFPS: no picture
+    // change, frees VRAM headroom on 12 GB cards (user log: DXGI local 10542/11150 MB).
+    ("DARNER_PACK_SMALL", "1"),
     // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
     // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
     // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
+    // Off by default: SUBMIT_SPLIT caused distant-tree flicker on a tester build (2026-12-02).
     // ("DARNER_SUBMIT_SPLIT", "2"),
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_OFF_LINE", "1"),
     ("DARNER_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
@@ -2748,12 +2749,20 @@ pub(crate) fn apply_execute_env(series_s: bool) {
             if v.is_empty() || std::env::var_os(k).is_some() {
                 continue;
             }
+            // Never re-pin a stale Streamline folder from darner-settings.txt (player log:
+            // C:\dev\sdk\streamline-… with no DLL → DLSS stayed off all session).
+            if k == "DARNER_STREAMLINE_DIR" && !has_streamline(Path::new(v)) {
+                continue;
+            }
             if k.starts_with("DARNER_MENU_") || k.starts_with("DARNER_") {
                 std::env::set_var(k, v);
             }
         }
         for (k, v) in &s {
             if k == NO_DLSS_NOTE {
+                continue;
+            }
+            if k == "DARNER_STREAMLINE_DIR" && !has_streamline(Path::new(v)) {
                 continue;
             }
             if std::env::var_os(k).is_none() {
@@ -2765,6 +2774,14 @@ pub(crate) fn apply_execute_env(series_s: bool) {
                 std::env::set_var(k, *v);
             }
         }
+        // Point env at the folder we actually found (after ignoring the stale path).
+        if let Some(dir) = streamline.as_ref() {
+            std::env::set_var("DARNER_STREAMLINE_DIR", dir);
+        }
+    }
+    // Drop the bad path from the settings file so the next Save And Restart cannot revive it.
+    if let Some(home_dir) = home_dir.as_ref() {
+        scrub_stale_streamline_setting(home_dir);
     }
     ensure_execute_log(series_s, home_dir.as_deref(), &here);
     if let Some(home_dir) = home_dir.as_ref()
@@ -2782,11 +2799,85 @@ pub(crate) fn apply_execute_env(series_s: bool) {
     ensure_mnk_for_execute();
     // In-game speech / menus / subtitles: default French for this fork when unset.
     ensure_game_locale_for_execute(home_dir.as_deref());
+    // FPS path for custom launchers (measured on the player's 2ed6f255 log: ~15 fps median,
+    // GPU ~64% busy, 4K present, DLSS off, RELAY=1 pinned by the launcher).
+    ensure_fps_path_for_execute(&menu, streamline.is_some());
     // Keep a chunk of the working set in RAM on PCs that have room, so Windows does
     // not page the title out during cutscene streaming (half-speed freezes). No
     // visual change. Skipped when DARNER_RAM_TRIM is on or the player already set it.
     suggest_keep_ram();
     keep_ram();
+}
+
+/// Quality-safe FPS defaults for `run --execute` after the player's log (median ~15 fps,
+/// VRAM nearly full, present 3840×2160, RELAY stuck at 1, Streamline missing).
+#[cfg(windows)]
+fn ensure_fps_path_for_execute(menu: &[(String, String)], has_dlss: bool) {
+    let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    // SAFETY: start path, before other threads.
+    unsafe {
+        // Custom GTA launchers often pin DARNER_RELAY=1; stage 2 is the measured default.
+        // Respect an explicit F1 / settings-file choice of 0 or 1.
+        match saved("DARNER_RELAY") {
+            Some("0") | Some("1") => {}
+            _ => {
+                let cur = std::env::var("DARNER_RELAY").unwrap_or_default();
+                if cur.is_empty() || cur == "1" {
+                    std::env::set_var("DARNER_RELAY", "2");
+                    eprintln!("FPS: DARNER_RELAY=2 (launcher had 1; F1 Relay still overrides if saved)");
+                }
+            }
+        }
+        // 4K monitors: present a 1440p window instead of a 3840×2160 swap chain.
+        // Scene size still comes from RESOLUTION / DLSS; this only caps the OS window.
+        if std::env::var_os("DARNER_WINDOW_MAX").is_none() && saved("DARNER_WINDOW_MAX").is_none() {
+            std::env::set_var("DARNER_WINDOW_MAX", "2560x1440");
+            eprintln!("FPS: DARNER_WINDOW_MAX=2560x1440 (4K desktop present was burning GPU)");
+        }
+        // Without DLSS, Series X defaults to a heavy scene: force 1080→1440 render.
+        if !has_dlss {
+            let has_res = std::env::var_os("DARNER_RENDER_1080P").is_some()
+                || std::env::var_os("DARNER_NATIVE_1440P").is_some();
+            if !has_res {
+                std::env::set_var("DARNER_RENDER_1080P", "1");
+                std::env::set_var("DARNER_NATIVE_1440P", "1");
+                eprintln!("FPS: no DLSS yet — forcing 1080→1440 scene (run Get-NVIDIA-DLSS.cmd)");
+            }
+        }
+        // With DLSS found: make sure upscaling is actually on (seed / settings may have been
+        // applied while Streamline was still missing).
+        if has_dlss && std::env::var_os("DARNER_DLSS").is_none() {
+            std::env::set_var("DARNER_DLSS", "1");
+            if std::env::var_os("DARNER_DLSS_MODE").is_none() {
+                std::env::set_var("DARNER_DLSS_MODE", "quality");
+            }
+            eprintln!("FPS: DLSS Quality enabled (was missing while Streamline path was broken)");
+        }
+    }
+}
+
+/// Removes a saved `DARNER_STREAMLINE_DIR=…` line that no longer contains `sl.interposer.dll`.
+#[cfg(windows)]
+fn scrub_stale_streamline_setting(home_dir: &Path) {
+    let path = home_dir.join("darner-settings.txt");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if let Some(v) = line.trim_start().strip_prefix("DARNER_STREAMLINE_DIR=")
+            && !v.trim().is_empty()
+            && !has_streamline(Path::new(v.trim()))
+        {
+            changed = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    if changed {
+        let _ = write_whole(&path, &out);
+        eprintln!("DLSS: removed stale DARNER_STREAMLINE_DIR from darner-settings.txt");
+    }
 }
 
 /// Hands the title `fr-FR` unless the player already set `DARNER_GAME_LOCALE` (F1 >
@@ -2906,6 +2997,9 @@ fn seed_thirty_fps_profile(home_dir: &Path) {
          DARNER_MENU_FPS=1000\r\n\
          DARNER_FPS_LINE=1\r\n\
          DARNER_TEXTURE_QUALITY=medium\r\n\
+         DARNER_RELAY=2\r\n\
+         DARNER_WINDOW_MAX=2560x1440\r\n\
+         DARNER_PACK_SMALL=1\r\n\
          DARNER_AMBIENT=0.8\r\n\
          DARNER_AMBIENT_SPECULAR=1\r\n\
          DARNER_AMBIENT_AIR=1\r\n",
@@ -2985,10 +3079,12 @@ fn suggest_keep_ram() {
     let Some(pc) = pc_ram_gb() else { return };
     // Leave headroom for Windows and the GPU driver; these floors are from the
     // keep_ram note (32 GB PCs paging the title from 15 GB down to 2 GB).
+    // Player log (2026-12-04): free physical fell to ~1.5 GB and pipeline compiles were
+    // deferred (memory guard) during play — cutscene freezes. Hold more of the working set.
     let keep = match pc {
-        32.. => 12u64,
-        24.. => 8,
-        16.. => 4,
+        32.. => 16u64,
+        24.. => 10,
+        16.. => 6,
         _ => return,
     };
     // SAFETY: start path, before other threads.

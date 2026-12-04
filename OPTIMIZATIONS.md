@@ -16,6 +16,12 @@ Based on official TrustNo1/Darner. **No resolution / texture / lighting cuts.**
 | `run --execute` reloads F1 `DARNER_MENU_*` (presets, res, DLSS…) from `darner-settings.txt` | Save And Restart no longer shows everything as NOT Set | None |
 | Seeds HIGH picture profile when F1 is all NOT Set | Series X + 1080→1440 + DLSS Quality, no FG — targets ~30 fps on RTX 50 12 GB | Mild upscale vs native 1440 DLAA; still “high” look |
 | Warns when Streamline/DLSS is missing | Explains the ~15 fps trap and how to run `get-dlss` | None |
+| Forces `DARNER_RELAY=2` when a custom launcher pinned `1` | Measured relay stage (player log stuck at 1) | None |
+| Caps window with `DARNER_WINDOW_MAX=2560x1440` | Avoids a 4K OS present on a 4K desktop | Window smaller; scene still from RES/DLSS |
+| Re-enables `DARNER_PACK_SMALL=1` | ~190 MB less VRAM on card hashes | None |
+| Ignores / scrubs stale `DARNER_STREAMLINE_DIR` without DLL | DLSS can find `%LOCALAPPDATA%\darner\nvidia-sdk` again | None |
+| Stronger `DARNER_KEEP_RAM_GB` (16 on 32 GB PCs) | Less cutscene paging when free RAM hit ~1.5 GB | None |
+| Without DLSS: force 1080→1440 scene | Avoids Series X 4K pixel load | Same as HIGH seed path |
 
 F1 defaults, ULTRA PERFORMANCE preset, DLSS, textures, and ambient are **unchanged** from upstream unless noted. Use the stock `Play-Darner.cmd` / `PLAY_FRAMEGEN.cmd` for the launcher.
 
