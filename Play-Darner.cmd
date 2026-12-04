@@ -14,11 +14,13 @@ if not exist "%DARNER_GAME_DIR%\game_scarlett_master.exe" (
   exit /b 2
 )
 set "runner=%~dp0darner-3d-rtx-pareto-residency.exe"
+if not exist "%runner%" set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" set "runner=%~dp0target\release\darner.exe"
 if not exist "%runner%" (
   call :show_error "launcher.batch.runner_missing" "Extract the Windows release or run cargo build --release --locked -p darner."
   exit /b 2
 )
+rem First exe / empty pipeline cache: `run --execute` opens the preload window itself.
 if not defined DARNER_AMBIENT_AIR set "DARNER_AMBIENT_AIR=1.5"
 if not defined DARNER_CACHE_DIR if defined DARNER_HOME set "DARNER_CACHE_DIR=%DARNER_HOME%\cache-pareto"
 if not defined DARNER_CACHE_DIR set "DARNER_CACHE_DIR=%LOCALAPPDATA%\Darner\cache-pareto"
@@ -40,7 +42,8 @@ if not defined DARNER_JOIN_PARTS set "DARNER_JOIN_PARTS=8"
 if not defined DARNER_UPLOAD_AHEAD set "DARNER_UPLOAD_AHEAD=1"
 if not defined DARNER_LEVELS_ON_DEMAND set "DARNER_LEVELS_ON_DEMAND=1"
 if not defined DARNER_CARD_BUFFERS_MIN_KB set "DARNER_CARD_BUFFERS_MIN_KB=64"
-if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=warn"
+if not defined DARNER_PIPELINE_BOOK set "DARNER_PIPELINE_BOOK=1"
+if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=info"
 "%runner%" run "%DARNER_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
 exit /b %errorlevel%
 

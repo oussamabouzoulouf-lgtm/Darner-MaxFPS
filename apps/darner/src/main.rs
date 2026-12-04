@@ -745,6 +745,12 @@ fn main() -> Result<()> {
             play::clear_stale_shaders(named_cache);
         }
     }
+    // Custom launchers call `run --execute` (not `play`): put the measured defaults
+    // and a log file in place before tracing starts, then preload below.
+    #[cfg(windows)]
+    if let Command::Run { execute: true, console, .. } = &cli.command {
+        play::apply_execute_env(matches!(console, Console::SeriesS));
+    }
     darner_core::logging::init("info");
     match cli.command {
         Command::Inspect {
@@ -903,6 +909,9 @@ fn main() -> Result<()> {
             // (A DLL the launcher names wins: one MFG Unlocker, not two.)
             #[cfg(windows)]
             if execute {
+                // Same first-start / empty-cache shader preload window as `darner play`.
+                // Without it, custom launchers compile shaders during gameplay (~7 fps freezes).
+                play::run_preload_if_needed(&exe);
                 if std::env::var_os("DARNER_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
                     play::load_mfg();
                 } else {

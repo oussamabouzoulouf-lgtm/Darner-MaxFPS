@@ -2674,13 +2674,142 @@ pub(crate) fn apply_defaults() {
     use clap::Parser;
     let Ok(home) = home() else { return };
     let menu = parse_menu(&std::fs::read_to_string(home.join("darner-settings.txt")).unwrap_or_default());
-    let (s, _) = settings(&Plain::parse_from(["play"]).play, &menu, None);
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let streamline = streamline_dir(&here);
+    let (s, _) = settings(&Plain::parse_from(["play"]).play, &menu, streamline.as_deref());
     // SAFETY: before anything else is set up: no other thread of ours runs yet.
     unsafe {
         for (k, v) in s.iter().filter(|(k, _)| std::env::var_os(k).is_none()) {
             std::env::set_var(k, v);
         }
     }
+}
+
+/// Custom GTA launchers start with `darner run … --execute` (not `darner play`), so they
+/// never got the measured performance switches, DLSS when Streamline is present, or a play
+/// log. Apply those here when unset. Call before [`darner_core::logging::init`].
+/// `series_s` matches `--console series-s`.
+#[cfg(windows)]
+pub(crate) fn apply_execute_env(series_s: bool) {
+    // SAFETY: first thing on the run path: no other thread of ours runs yet.
+    unsafe {
+        for (k, v) in SETTINGS {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, *v);
+            }
+        }
+    }
+    if let Ok(home_dir) = home() {
+        let menu = parse_menu(&std::fs::read_to_string(home_dir.join("darner-settings.txt")).unwrap_or_default());
+        // SAFETY: as above.
+        unsafe {
+            for (k, v) in &menu {
+                if k.starts_with("DARNER_MENU_") || k == "DARNER_REFLEX" || v.is_empty() {
+                    continue;
+                }
+                if std::env::var_os(k).is_none() {
+                    std::env::set_var(k, v);
+                }
+            }
+            if let Some(rt) = menu.iter().rev().find(|(k, _)| k == RT).map(|(_, v)| v.as_str()) {
+                if matches!(rt, "off" | "software" | "hardware")
+                    && std::env::var_os("DARNER_BVH_BUILDER").is_none()
+                    && std::env::var_os("DARNER_HW_RT").is_none()
+                {
+                    match rt {
+                        "software" => std::env::set_var("DARNER_BVH_BUILDER", "1"),
+                        "hardware" => std::env::set_var("DARNER_HW_RT", "1"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if std::env::var_os("DARNER_LOG_FILE").is_none()
+            && let Ok(log) = log_file(&home_dir.join("logs"))
+        {
+            let header = format!(
+                "# run --execute console={} build={}\n",
+                if series_s { "series-s" } else { "series-x" },
+                darner_hle::start_notice::BUILD
+            );
+            let _ = std::fs::write(&log, header);
+            eprintln!("Log: {}", log.display());
+            // SAFETY: as above.
+            unsafe {
+                std::env::set_var("DARNER_LOG_FILE", &log);
+            }
+        }
+        if std::env::var_os("DARNER_MENU_FILE").is_none() {
+            let menu_file = home_dir.join("darner-settings.txt");
+            // SAFETY: as above.
+            unsafe {
+                std::env::set_var("DARNER_MENU_FILE", &menu_file);
+            }
+        }
+    }
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    if let Some(dir) = streamline_dir(&here) {
+        // SAFETY: as above.
+        unsafe {
+            if std::env::var_os("DARNER_STREAMLINE_DIR").is_none() {
+                std::env::set_var("DARNER_STREAMLINE_DIR", &dir);
+            }
+            if std::env::var_os("DARNER_DLSS").is_none() {
+                std::env::set_var("DARNER_DLSS", "1");
+                if std::env::var_os("DARNER_DLSS_MODE").is_none() {
+                    std::env::set_var("DARNER_DLSS_MODE", if series_s { "performance" } else { "quality" });
+                }
+            }
+        }
+    }
+    if !series_s {
+        // SAFETY: as above.
+        unsafe {
+            if std::env::var_os("DARNER_NATIVE_1440P").is_none()
+                && std::env::var_os("DARNER_RENDER_1080P").is_none()
+                && std::env::var_os("DARNER_NATIVE_SIZE").is_none()
+            {
+                std::env::set_var("DARNER_NATIVE_1440P", "1");
+            }
+        }
+    }
+}
+
+/// First-start / empty-cache shader preload for `darner run … --execute` (custom launchers).
+/// Same window and `--all` warm as `darner play`. Call after logging is set up.
+#[cfg(windows)]
+pub(crate) fn run_preload_if_needed(exe: &Path) {
+    let force = std::env::var_os("DARNER_PRELOAD").is_some_and(|v| v == "1");
+    let skip = std::env::var("DARNER_FIRST_START_PRELOAD").as_deref() == Ok("0") || relaunched();
+    let named_cache = darner_core::folders::cache_named();
+    let Ok(home_dir) = home() else {
+        if force {
+            clear_stale_shaders(named_cache);
+            preload(exe, None);
+        }
+        return;
+    };
+    let program = std::env::current_exe().ok();
+    let warmup = if skip || named_cache {
+        None
+    } else {
+        program.as_ref().and_then(|p| warmup_mark(&home_dir, p))
+    };
+    let mark = (!skip).then(|| program.as_ref().and_then(|p| mark_path(&home_dir, p))).flatten();
+    let empty = darner_core::Config::load().ok().is_some_and(|cfg| needs_pipelines(&cfg.cache_dir.join("pipelines")));
+    clear_stale_shaders(named_cache);
+    if !(force || warmup.is_some() || (empty && mark.is_some())) {
+        return;
+    }
+    if warmup.is_some() {
+        println!("{}", tr("play.preload.incomplete"));
+        println!("{}", tr("play.preload.skip_hint"));
+    } else if empty {
+        println!("{}", tr("play.preload.cache_empty"));
+        println!("{}", tr("play.preload.duration"));
+    }
+    let _ = one_at_a_time();
+    preload(exe, warmup.as_deref().or(mark.as_deref()));
 }
 
 /// A PowerShell word holding `text` as it is.
