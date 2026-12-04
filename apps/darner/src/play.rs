@@ -123,10 +123,27 @@ const SETTINGS: &[(&str, &str)] = &[
     // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
     // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
     // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("DARNER_SUBMIT_SPLIT", "2"),
+    // Mode 1 stays off: with it, distant trees flickered (2026-12-02). Mode 2 is the one that
+    // does not publish those submissions.
+    ("DARNER_SUBMIT_SPLIT", "2"),
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("DARNER_OFF_LINE", "1"),
+    // The submitting thread asks which pages were written without the reset interrupt, and a
+    // helper resets behind it. A call that found pages cost 70-105 us downtown with the reset
+    // and makes no round of interrupts without it; the journal still names every write.
+    ("DARNER_ASK_FAST", "1"),
+    // A refresh the journal says copies nothing is left out as it is queued. The flush would
+    // give the same answer: only notes arrive between the two, and a refresh that must see
+    // one of ours is done before that write.
+    ("DARNER_REFRESH_ADD_SIFT", "1"),
+    // The sweep of idle copies runs on its own thread, off the one a frame waits for.
+    ("DARNER_SWEEP_OFF_THREAD", "1"),
+    // Alias copies between R32 and R9G9B9E5 go texture to texture. A play run did 81 of them
+    // a frame, two copies and two barriers each, 8.4 ms of the card; one copy lands the same bits.
+    ("DARNER_ALIAS_DIRECT", "1"),
+    // The XMA decoder above the card's helper threads. At their level a loaded submission
+    // emptied a voice's ring and the sound stuttered (#1970).
+    ("DARNER_XMA_PRIORITY", "2"),
     ("DARNER_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
@@ -212,7 +229,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // Not DARNER_COMPILE_MEMORY=0 (it was in v2026.11.30.01): without the
     // memory admission the warm-up's 8 processes compile at once on 16 GB PCs
     // (issue 4017 suspect); its gain here was within noise (16.2 vs 15.7 fps).
-    ("DARNER_TEXTURE_SOFT_MB", "3000"),
+    // None (0): past 3000 MB the sweep let idle texture copies go while a 12 GB card still
+    // had room, and the next use uploaded them again. A card that must stay under a line
+    // sets the MB itself. Unlike DARNER_TEXTURE_BUDGET_MB this never refuses a new copy.
+    ("DARNER_TEXTURE_SOFT_MB", "0"),
     ("DARNER_LAZY_COMPARE_MB", "64"),
     ("DARNER_LAZY_NARROW", "1"),
     ("DARNER_TABLE_SAME", "1"),
