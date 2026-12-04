@@ -26,9 +26,10 @@
 //! anti-aliased text in the theme's colours on a dark box, scaled by the
 //! picture's height (95% to 275%; `DARNER_UI_PCT`, 50 or more, sets the scale
 //! itself), copied onto the swap chain's buffer in the middle of the picture.
-//! The mouse works it too: the row under it is picked, a left click changes or
-//! runs it, a right click goes back, the wheel moves through the rows. An arrow
-//! key held down repeats.
+//! The mouse works it too: a left click changes or runs the row under it, a
+//! right click goes back, and the wheel moves through the rows. Moving the
+//! mouse alone does not change the row picked (it used to, which scrolled the
+//! list under the cursor). An arrow key held down repeats.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -3102,7 +3103,18 @@ impl Menu {
             // and a launcher's path with one broke the quoted command (#563).
             Some(_) => ("$env:DARNER_MENU_PLAY".to_owned(), get("DARNER_MENU_ARGS")),
             None => {
-                let Some(exe) = std::env::current_exe().ok().filter(|_| own_command) else {
+                // Custom GTA launchers often start `victory.exe` / `darner.exe` without
+                // `DARNER_MENU_PLAY`. Restart that same binary with the same args so
+                // "Save And Restart Now" works. Unit-test binaries keep the old notice
+                // (their names are not darner/victory).
+                let exe = std::env::current_exe().ok();
+                let runner = exe.as_ref().is_some_and(|p| {
+                    p.file_stem().and_then(|n| n.to_str()).is_some_and(|n| {
+                        let n = n.to_ascii_lowercase();
+                        n == "darner" || n == "victory"
+                    })
+                });
+                let Some(exe) = exe.filter(|_| own_command || runner) else {
                     self.note = "menu.notice.restart_manually".to_owned();
                     return;
                 };
@@ -3422,7 +3434,10 @@ impl Menu {
         hit_test_menu_box(pos, self.backbuffer, &layout, hits, &visible)
     }
 
-    /// Updates hover selection only when the cursor actually moved (`!= last_cursor`).
+    /// Hit-tests the cursor for clicks without changing the row picked. Mouse move
+    /// alone used to re-pick the row under the cursor, which scrolled the list
+    /// (the picked row is kept in the middle of the window); only the wheel and
+    /// keys should move through rows now.
     fn handle_hover(&mut self, cursor: Option<(u32, u32)>) -> Option<BoxHit> {
         if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
             return None;
@@ -3431,36 +3446,8 @@ impl Menu {
             self.last_cursor = None;
             return None;
         };
-        let hit = self.hit_test(pos);
-        if self.last_cursor != Some(pos) {
-            self.last_cursor = Some(pos);
-            if let Some(hit) = hit {
-                let row_changed = if self.picking {
-                    let changed = self.import_at != hit.row;
-                    self.import_at = hit.row;
-                    changed
-                } else if let Some(b) = self.binds.as_mut() {
-                    let changed = b.at != hit.row;
-                    b.at = hit.row;
-                    changed
-                } else if let Some(done) = self.auto.done.as_mut() {
-                    let changed = done.at != hit.row;
-                    done.at = hit.row;
-                    changed
-                } else {
-                    let changed = self.at != hit.row;
-                    self.at = hit.row;
-                    changed
-                };
-                if row_changed {
-                    if [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str()) {
-                        self.note.clear();
-                    }
-                    self.changed = true;
-                }
-            }
-        }
-        hit
+        self.last_cursor = Some(pos);
+        self.hit_test(pos)
     }
 
     /// Runs Enter / Left-Click logic in `picking` mode for the selected `import_at`.
@@ -3479,14 +3466,19 @@ impl Menu {
     fn activate_action(&mut self, action: usize, confirmed: bool) {
         match action {
             SAVE_RESTART => {
+                // Left/right on PRESETS only shows a pick until Enter; commit it here too so
+                // "Save And Restart" after choosing a preset actually writes those rows.
+                let _ = self.apply_picked_preset();
                 if self.save() {
                     self.restart(Then::Play);
                 }
             }
             SAVE_NEXT => {
+                let _ = self.apply_picked_preset();
                 self.save();
             }
             SAVE_QUIT => {
+                let _ = self.apply_picked_preset();
                 if self.save() {
                     tracing::info!("settings menu: saved, closing the game");
                     // The pipelines made since the last save would go with the process.
@@ -3503,12 +3495,14 @@ impl Menu {
             }
             PRELOAD if !confirmed => self.note = CONFIRM_PRELOAD.to_owned(),
             PRELOAD => {
+                let _ = self.apply_picked_preset();
                 if self.save() {
                     self.restart(Then::Preload);
                 }
             }
             CLEAR if !confirmed => self.note = CONFIRM_CLEAR.to_owned(),
             CLEAR => {
+                let _ = self.apply_picked_preset();
                 if self.save() {
                     self.restart(Then::ClearShaders);
                 }
@@ -5125,6 +5119,29 @@ mod tests {
         assert_eq!((menu.values[rt].as_str(), menu.values[preset].as_str()), ("software", "custom"));
     }
 
+    #[test]
+    fn save_actions_commit_a_pending_preset_before_writing() {
+        with_temp_settings_file(|file| {
+            let mut menu = blank_menu();
+            let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
+            let (preset, console, s, dlss) = (at(PRESET), at(CONSOLE), at(S_RES), at(DLSS));
+            "custom".clone_into(&mut menu.values[preset]);
+            menu.started = menu.values.clone();
+            menu.change(preset, 1);
+            assert_eq!(menu.preset_pick.as_deref(), Some("ultra"));
+            menu.activate_action(SAVE_NEXT, false);
+            assert!(menu.preset_pick.is_none());
+            assert_eq!(menu.values[preset], "ultra");
+            assert_eq!(
+                (menu.values[console].as_str(), menu.values[s].as_str(), menu.values[dlss].as_str()),
+                ("series-s", "540", "performance")
+            );
+            let saved = std::fs::read_to_string(file).unwrap();
+            assert!(saved.contains("DARNER_MENU_PRESET=ultra"), "{saved}");
+            assert!(saved.contains("DARNER_MENU_CONSOLE=series-s"), "{saved}");
+        });
+    }
+
     /// `DARNER_MENU_SHOT=<folder>`: the menu's picture, page by page, as PPM files there, at
     /// the scale of a picture `DARNER_MENU_SHOT_HEIGHT` lines high (1080 without it); also
     /// the key bindings, the list of saves and the frame-rate line.
@@ -5515,40 +5532,38 @@ mod tests {
     }
 
     #[test]
-    fn hover_updates_selection_only_when_cursor_moves() {
+    fn hover_does_not_change_selection_on_mouse_move() {
         let mut menu = blank_menu();
         let shown = menu.main_visible_rows();
+        let start = menu.at;
         let target = shown[3];
+        assert_ne!(start, target);
         let pos = point_of(&menu, target, false);
-        // First movement onto the row picks it.
-        menu.handle_hover(Some(pos));
-        assert_eq!(menu.at, target);
-        assert!(menu.changed);
-
-        // Stationary cursor must NOT override keyboard Up/Down.
+        // Moving onto another row must not pick it (that scrolled the list under the cursor).
         menu.changed = false;
+        let hit = menu.handle_hover(Some(pos));
+        assert_eq!(hit.map(|h| h.row), Some(target));
+        assert_eq!(menu.at, start);
+        assert!(!menu.changed);
+        assert_eq!(menu.last_cursor, Some(pos));
+
+        // Keyboard / wheel still pick; hover over the old row must not override that.
         menu.at = menu.step(1);
         let next = menu.at;
         assert_ne!(next, target);
+        menu.changed = false;
         menu.handle_hover(Some(pos));
         assert_eq!(menu.at, next);
         assert!(!menu.changed);
 
-        // Moving within the same button preserves CONFIRM_PRELOAD; moving to another clears it.
+        // Confirm notes stay until a click or a wheel/key leaves the button.
         turn_to(&mut menu, "tools");
         menu.at = ITEMS.len() + PRELOAD;
-        let pos_a = point_of(&menu, ITEMS.len() + PRELOAD, false);
-        let pos_b = (pos_a.0 + 5, pos_a.1);
-        menu.last_cursor = Some(pos_a);
         menu.note = CONFIRM_PRELOAD.to_owned();
-        menu.handle_hover(Some(pos_b));
-        assert_eq!(menu.at, ITEMS.len() + PRELOAD);
-        assert_eq!(menu.note, CONFIRM_PRELOAD);
-
         let other_pos = point_of(&menu, ITEMS.len() + CLEAR, false);
         menu.handle_hover(Some(other_pos));
-        assert_eq!(menu.at, ITEMS.len() + CLEAR);
-        assert!(menu.note.is_empty());
+        assert_eq!(menu.at, ITEMS.len() + PRELOAD);
+        assert_eq!(menu.note, CONFIRM_PRELOAD);
     }
 
     #[test]
