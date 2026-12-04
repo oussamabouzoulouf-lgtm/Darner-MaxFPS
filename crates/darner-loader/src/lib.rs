@@ -33,6 +33,7 @@ mod crash;
 pub mod descriptor_sites;
 #[cfg(windows)]
 pub mod heap_sites;
+pub mod detail;
 pub mod frame_rate;
 pub mod prepare;
 #[cfg(any(windows, test))]
