@@ -3065,10 +3065,28 @@ impl Menu {
             Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error),
         };
+        // Always re-write the picture profile rows when they hold a valid choice. Deltas alone
+        // skipped Resolution when the in-memory value already matched `started` (from env)
+        // even though the settings file never got that line — next start looked "unsaved".
+        let picture = |var: &str| {
+            matches!(
+                var,
+                PRESET | CONSOLE | X_RES | S_RES | S_OUT | DLSS | RT | REFLEX | "DARNER_MENU_FPS" | "DARNER_MENU_FRAMEGEN" | "DARNER_MENU_FG_TYPE" | "DARNER_DLSS_PRESET" | ADAPTER
+            )
+        };
         let changed: Vec<(&str, &str)> = ITEMS
             .iter()
             .enumerate()
-            .filter(|(i, item)| self.values[*i] != self.started[*i] && saved_row(item.var))
+            .filter(|(i, item)| {
+                if !saved_row(item.var) {
+                    return false;
+                }
+                let now = self.values[*i].as_str();
+                if self.values[*i] != self.started[*i] {
+                    return true;
+                }
+                picture(item.var) && index_of(item, now).is_some()
+            })
             .map(|(i, item)| (item.var, self.values[i].as_str()))
             .collect();
         let text = merged_settings(&previous, &changed);

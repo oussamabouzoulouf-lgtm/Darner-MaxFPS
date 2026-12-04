@@ -27,7 +27,11 @@ rem First exe / empty pipeline cache: `run --execute` opens the preload window i
 if not defined DARNER_AMBIENT_AIR set "DARNER_AMBIENT_AIR=1.5"
 if not defined DARNER_HOME set "DARNER_HOME=%LOCALAPPDATA%\darner"
 if not defined DARNER_CACHE_DIR set "DARNER_CACHE_DIR=%DARNER_HOME%\cache-pareto"
+rem Game progress (XGameSave) must stay outside the shader cache and stable across launches.
+if not defined DARNER_DATA_DIR set "DARNER_DATA_DIR=%DARNER_HOME%\data"
 if not exist "%DARNER_HOME%\logs" mkdir "%DARNER_HOME%\logs" 2>nul
+if not exist "%DARNER_DATA_DIR%\saves" mkdir "%DARNER_DATA_DIR%\saves" 2>nul
+if not defined DARNER_MENU_FILE set "DARNER_MENU_FILE=%DARNER_HOME%\darner-settings.txt"
 if not defined DARNER_TEXTURE_NO_WAIT set "DARNER_TEXTURE_NO_WAIT=1"
 rem Force relay stage 2 even if a custom launcher exported RELAY=1 (player log: stuck at 1).
 set "DARNER_RELAY=2"

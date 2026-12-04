@@ -26,6 +26,9 @@ Based on official TrustNo1/Darner. **No resolution / texture / lighting cuts.**
 | No second `victory` cargo bin (copy after build) | Avoids compiling/linking main.rs twice | Same `victory.exe` for GTA launchers |
 | `diag` profile uses thin LTO | Faster diagnostics builds | Diag / captures only, not the play FPS path |
 | `dev` debug = line-tables-only | Faster `cargo test` links | Backtraces still usable |
+| F1 picture rows always re-saved; execute path honours saved Console/RES | Resolution / Console stuck after Save | None |
+| `run --execute` uses F1 `DARNER_MENU_CONSOLE` for the real console | CLI `--console series-x` no longer ignores Series S + 720 | Matches F1 |
+| Pins `DARNER_DATA_DIR=…\data` + creates `saves\` | Game progress stays next to HOME, not under cache-pareto | None |
 
 F1 defaults, ULTRA PERFORMANCE preset, DLSS, textures, and ambient are **unchanged** from upstream unless noted. Use the stock `Play-Darner.cmd` / `PLAY_FRAMEGEN.cmd` for the launcher.
 
