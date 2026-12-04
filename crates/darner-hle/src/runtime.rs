@@ -341,18 +341,54 @@ pub fn title() -> Title {
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     let efficiency = std::env::var_os("DARNER_EFFICIENCY_MODE").is_some_and(|v| v == "1");
-    if let Err(error) = set_console_power_throttling(efficiency) {
-        tracing::warn!(%error, "ProcessPowerThrottling opt-out failed");
+    let timer_held = match set_console_power_throttling(efficiency) {
+        Ok(held) => held,
+        Err(error) => {
+            tracing::warn!(%error, "ProcessPowerThrottling opt-out failed");
+            false
+        }
+    };
+    if !timer_held {
+        // Build 10.0.26300 answered the combined mask with error 1
+        // ("Fonction incorrecte") and the mixer's 4 ms sleep then falls
+        // back to the 15.6 ms tick: a 5.3 ms block underruns every time.
+        // Ask again, once a second, for the whole run.
+        let _ = std::thread::Builder::new().name("darner-timer".into()).spawn(move || {
+            loop {
+                pin_timer_resolution();
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
     }
     // SAFETY: plain process timer setting.
     unsafe { timeBeginPeriod(1) };
+    let actual = pin_timer_resolution();
+    tracing::info!(actual_100ns = actual, "timer resolution asked at 1 ms");
     ahead_of_other_programs();
     darner_gpu::place_process();
 }
 
+/// `NtSetTimerResolution` to 1 ms. `timeBeginPeriod` is the documented ask;
+/// this one still lands when the power-throttling class refuses the ask.
 #[cfg(windows)]
-fn set_console_power_throttling(efficiency: bool) -> std::io::Result<()> {
-    use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+fn pin_timer_resolution() -> u32 {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSetTimerResolution(requested: u32, set: i32, actual: *mut u32) -> i32;
+    }
+    let mut actual = 0u32;
+    // 10_000 × 100 ns = 1 ms. 156250 is the old 15.6 ms tick, still in force.
+    // SAFETY: the out-parameter is a local that outlives the call.
+    let status = unsafe { NtSetTimerResolution(10_000, 1, &mut actual) };
+    if status < 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(status, actual_100ns = actual, "timer resolution was not taken"));
+    }
+    actual
+}
+
+#[cfg(windows)]
+fn set_console_power_throttling(efficiency: bool) -> std::io::Result<bool> {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
@@ -373,13 +409,27 @@ fn set_console_power_throttling(efficiency: bool) -> std::io::Result<()> {
         };
         if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     };
-    match set(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution) {
-        // Windows 10 rejects the timer-resolution bit used on Windows 11.
-        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
-            if efficiency { Ok(()) } else { set(execution) }
-        }
-        result => result,
+    let timer_bit = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    let both = set(timer_bit | execution);
+    if both.is_ok() {
+        return Ok(true);
     }
+    // Windows 10 rejects the timer bit. Build 10.0.26300 rejects the
+    // combined mask with ERROR_INVALID_FUNCTION (1), not
+    // ERROR_INVALID_PARAMETER, so the old retry never ran and the audio
+    // mixer kept the 15.6 ms tick. Each mechanism is asked for on its own.
+    let timer = set(timer_bit);
+    let speed = if efficiency { Ok(()) } else { set(execution) };
+    tracing::info!(
+        combined = both.is_ok(),
+        timer = timer.is_ok(),
+        speed = speed.is_ok(),
+        "power throttling opt-out"
+    );
+    if timer.is_ok() {
+        return Ok(true);
+    }
+    speed.map(|()| false)
 }
 
 /// The title's streaming thread runs below normal priority (on the console
