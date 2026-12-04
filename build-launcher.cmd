@@ -30,11 +30,14 @@ if not exist "%OUTDIR%\darner.exe" (
   exit /b 1
 )
 
-rem Always refresh victory.exe from darner.exe (no second cargo bin / link).
-echo [*] Copying darner.exe -^> victory.exe for launcher compatibility...
-copy /Y "%OUTDIR%\darner.exe" "%OUTDIR%\victory.exe" >nul
+rem Cargo also emits victory.exe ([[bin]] in apps/darner); copy is a fallback if a
+rem tree is mid-update or only darner.exe was built.
 if not exist "%OUTDIR%\victory.exe" (
-  echo [!!] %OUTDIR%\victory.exe still missing after copy.
+  echo [*] Copying darner.exe -^> victory.exe for launcher compatibility...
+  copy /Y "%OUTDIR%\darner.exe" "%OUTDIR%\victory.exe" >nul
+)
+if not exist "%OUTDIR%\victory.exe" (
+  echo [!!] %OUTDIR%\victory.exe still missing after build.
   exit /b 1
 )
 

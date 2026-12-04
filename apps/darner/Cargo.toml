@@ -7,9 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# GTA launchers still look for `victory.exe`. Do not add a second [[bin]] for it:
-# that compiled and linked the same main.rs twice (fat LTO paid the link twice).
-# `build-launcher.cmd` copies `darner.exe` → `victory.exe` after the build instead.
+# AmericasLauncher / GTA launchers require `target\release\victory.exe` after Build.
+# Emitting it as a second bin (same main.rs) is what those UIs check for — a post-build
+# copy alone is skipped when the launcher runs plain `cargo build --release -p darner`.
+[[bin]]
+name = "victory"
+path = "src/main.rs"
 
 [dependencies]
 darner-core.workspace = true

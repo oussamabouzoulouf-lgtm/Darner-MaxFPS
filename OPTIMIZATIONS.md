@@ -23,7 +23,7 @@ Based on official TrustNo1/Darner. **No resolution / texture / lighting cuts.**
 | Stronger `DARNER_KEEP_RAM_GB` (16 on 32 GB PCs) | Less cutscene paging when free RAM hit ~1.5 GB | None |
 | Without DLSS: force 1080→1440 scene | Avoids Series X 4K pixel load | Same as HIGH seed path |
 | `build-launcher.cmd` defaults to `--profile fast` | ~3 min vs 10+ min fat-LTO release | Same as play-nvidia.ps1; `build-launcher.cmd release` for fat LTO |
-| No second `victory` cargo bin (copy after build) | Avoids compiling/linking main.rs twice | Same `victory.exe` for GTA launchers |
+| `victory` cargo bin kept (AmericasLauncher checks it) | Build button finds `target\release\victory.exe` | Same binary as `darner.exe` |
 | `diag` profile uses thin LTO | Faster diagnostics builds | Diag / captures only, not the play FPS path |
 | `dev` debug = line-tables-only | Faster `cargo test` links | Backtraces still usable |
 | F1 picture rows always re-saved; execute path honours saved Console/RES | Resolution / Console stuck after Save | None |
