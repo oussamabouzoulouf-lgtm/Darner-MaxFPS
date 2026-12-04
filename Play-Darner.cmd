@@ -48,7 +48,13 @@ if not defined DARNER_MNK set "DARNER_MNK=1"
 if not defined DARNER_MOUSE_CAPTURE set "DARNER_MOUSE_CAPTURE=1"
 if not defined DARNER_MOUSE_WARP set "DARNER_MOUSE_WARP=1"
 if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=info"
-"%runner%" run "%DARNER_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
+rem Prefer Series X + DLSS Quality from seeded settings (30 fps target). series-s here is only
+rem a fallback when darner-settings.txt has no console row yet.
+if not exist "%LOCALAPPDATA%\darner\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" if not exist "%~dp0nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" (
+  echo [!] DLSS/Streamline not found beside the runner or in %%LOCALAPPDATA%%\darner\nvidia-sdk
+  echo [!] Without it, expect ~15 fps. Run Get-NVIDIA-DLSS.cmd once, then relaunch.
+)
+"%runner%" run "%DARNER_GAME_DIR%\game_scarlett_master.exe" --console series-x --execute
 exit /b %errorlevel%
 
 :usage

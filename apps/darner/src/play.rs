@@ -2701,12 +2701,22 @@ pub(crate) fn apply_execute_env(series_s: bool) {
     plain.play.series_s = series_s;
 
     let home_dir = home().ok();
+    // When F1 was left on NOT Set (common with custom launchers), seed a ~30 fps profile
+    // without frame generation: Series X, 1080→1440, DLSS Quality, RT off. Same look class
+    // as upstream's measured ~27–30 fps path on RTX 40/50 12 GB cards.
+    if let Some(home_dir) = home_dir.as_ref() {
+        seed_thirty_fps_profile(home_dir);
+    }
     let menu = home_dir
         .as_ref()
         .map(|h| parse_menu(&std::fs::read_to_string(h.join("darner-settings.txt")).unwrap_or_default()))
         .unwrap_or_default();
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
     let streamline = streamline_dir(&here);
+    if streamline.is_none() {
+        eprintln!("DLSS missing: without NVIDIA Streamline this PC stays near 15 fps at Series X.");
+        eprintln!("Run:  .\\Get-NVIDIA-DLSS.cmd   (or: victory.exe get-dlss)  then relaunch.");
+    }
     // Same mapping as `darner play`: presets / console / DLSS in the file become real switches,
     // and F1 can read the `DARNER_MENU_*` lines from the environment after a Save And Restart.
     let (s, _) = settings(&plain.play, &menu, streamline.as_deref());
@@ -2769,6 +2779,46 @@ pub(crate) fn apply_execute_env(series_s: bool) {
     // visual change. Skipped when DARNER_RAM_TRIM is on or the player already set it.
     suggest_keep_ram();
     keep_ram();
+}
+
+/// Seeds `%LOCALAPPDATA%\darner\darner-settings.txt` with a no-framegen ~30 fps picture
+/// profile when the player has never set Presets / Resolution / DLSS (all NOT Set in F1).
+/// Does not overwrite choices they already saved.
+#[cfg(windows)]
+fn seed_thirty_fps_profile(home_dir: &Path) {
+    let path = home_dir.join("darner-settings.txt");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let menu = parse_menu(&text);
+    let has = |key: &str| menu.iter().any(|(k, v)| k == key && !v.is_empty());
+    // Only when the picture rows are still unset — that is the 15 fps “naked” launcher case.
+    if has(PRESET) || has("DARNER_MENU_DLSS") || has("DARNER_MENU_RES") || has("DARNER_MENU_CONSOLE") {
+        return;
+    }
+    let mut out = text;
+    if !out.is_empty() && !out.ends_with(['\n', '\r']) {
+        out.push_str("\r\n");
+    }
+    // high: Series X, 1080→1440, DLSS Quality, RT off — good look, aims ~30 fps without FG
+    // on RTX 5070 12 GB class cards (upstream README: ~27–30 on 4070 SUPER at this class).
+    out.push_str(
+        "DARNER_MENU_PRESET=high\r\n\
+         DARNER_MENU_CONSOLE=series-x\r\n\
+         DARNER_MENU_RES=1080to1440\r\n\
+         DARNER_MENU_S_RES=720\r\n\
+         DARNER_MENU_DLSS=quality\r\n\
+         DARNER_MENU_RT=off\r\n\
+         DARNER_MENU_FRAMEGEN=0\r\n\
+         DARNER_MENU_FPS=1000\r\n\
+         DARNER_FPS_LINE=1\r\n\
+         DARNER_TEXTURE_QUALITY=medium\r\n\
+         DARNER_AMBIENT=0.8\r\n\
+         DARNER_AMBIENT_SPECULAR=1\r\n\
+         DARNER_AMBIENT_AIR=1\r\n",
+    );
+    if write_whole(&path, &out).is_ok() {
+        eprintln!("Picture: seeded HIGH preset (Series X, 1080→1440, DLSS Quality, no frame gen) for ~30 fps.");
+        eprintln!("Change it in F1 if you want; your next Save keeps your choice.");
+    }
 }
 
 /// Turns on mouse+keyboard look for `run --execute` when the player has not chosen yet.

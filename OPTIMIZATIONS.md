@@ -14,6 +14,8 @@ Based on official TrustNo1/Darner. **No resolution / texture / lighting cuts.**
 | `run --execute` enables MNK + mouse capture/warp + `bindings.ini` | Mouse look 360° works without opening F1 first | None |
 | Auto `DARNER_KEEP_RAM_GB` on 16+ GB PCs | Cuts cutscene freezes from Windows paging the title out | None |
 | `run --execute` reloads F1 `DARNER_MENU_*` (presets, res, DLSS…) from `darner-settings.txt` | Save And Restart no longer shows everything as NOT Set | None |
+| Seeds HIGH picture profile when F1 is all NOT Set | Series X + 1080→1440 + DLSS Quality, no FG — targets ~30 fps on RTX 50 12 GB | Mild upscale vs native 1440 DLAA; still “high” look |
+| Warns when Streamline/DLSS is missing | Explains the ~15 fps trap and how to run `get-dlss` | None |
 
 F1 defaults, ULTRA PERFORMANCE preset, DLSS, textures, and ambient are **unchanged** from upstream unless noted. Use the stock `Play-Darner.cmd` / `PLAY_FRAMEGEN.cmd` for the launcher.
 
