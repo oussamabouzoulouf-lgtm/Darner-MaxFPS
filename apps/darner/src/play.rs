@@ -2686,44 +2686,57 @@ pub(crate) fn apply_defaults() {
 }
 
 /// Custom GTA launchers start with `darner run … --execute` (not `darner play`), so they
-/// never got the measured performance switches, DLSS when Streamline is present, or a play
-/// log. Apply those here when unset. Call before [`darner_core::logging::init`].
-/// `series_s` matches `--console series-s`.
+/// never got the measured performance switches, F1's saved `DARNER_MENU_*` rows (presets,
+/// resolution, DLSS…), DLSS when Streamline is present, or a play log. Apply those here
+/// when unset. Call before [`darner_core::logging::init`]. `series_s` matches `--console series-s`.
 #[cfg(windows)]
 pub(crate) fn apply_execute_env(series_s: bool) {
+    use clap::Parser;
+    #[derive(clap::Parser)]
+    struct Plain {
+        #[command(flatten)]
+        play: Play,
+    }
+    let mut plain = Plain::parse_from(["play"]);
+    plain.play.series_s = series_s;
+
+    let home_dir = home().ok();
+    let menu = home_dir
+        .as_ref()
+        .map(|h| parse_menu(&std::fs::read_to_string(h.join("darner-settings.txt")).unwrap_or_default()))
+        .unwrap_or_default();
+    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let streamline = streamline_dir(&here);
+    // Same mapping as `darner play`: presets / console / DLSS in the file become real switches,
+    // and F1 can read the `DARNER_MENU_*` lines from the environment after a Save And Restart.
+    let (s, _) = settings(&plain.play, &menu, streamline.as_deref());
+
     // SAFETY: first thing on the run path: no other thread of ours runs yet.
     unsafe {
+        // F1 shows "NOT Set" when these are missing from the environment even if the file has them.
+        for (k, v) in &menu {
+            if v.is_empty() || std::env::var_os(k).is_some() {
+                continue;
+            }
+            if k.starts_with("DARNER_MENU_") || k.starts_with("DARNER_") {
+                std::env::set_var(k, v);
+            }
+        }
+        for (k, v) in &s {
+            if k == NO_DLSS_NOTE {
+                continue;
+            }
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
+        }
         for (k, v) in SETTINGS {
             if std::env::var_os(k).is_none() {
                 std::env::set_var(k, *v);
             }
         }
     }
-    if let Ok(home_dir) = home() {
-        let menu = parse_menu(&std::fs::read_to_string(home_dir.join("darner-settings.txt")).unwrap_or_default());
-        // SAFETY: as above.
-        unsafe {
-            for (k, v) in &menu {
-                if k.starts_with("DARNER_MENU_") || k == "DARNER_REFLEX" || v.is_empty() {
-                    continue;
-                }
-                if std::env::var_os(k).is_none() {
-                    std::env::set_var(k, v);
-                }
-            }
-            if let Some(rt) = menu.iter().rev().find(|(k, _)| k == RT).map(|(_, v)| v.as_str()) {
-                if matches!(rt, "off" | "software" | "hardware")
-                    && std::env::var_os("DARNER_BVH_BUILDER").is_none()
-                    && std::env::var_os("DARNER_HW_RT").is_none()
-                {
-                    match rt {
-                        "software" => std::env::set_var("DARNER_BVH_BUILDER", "1"),
-                        "hardware" => std::env::set_var("DARNER_HW_RT", "1"),
-                        _ => {}
-                    }
-                }
-            }
-        }
+    if let Some(home_dir) = home_dir.as_ref() {
         if std::env::var_os("DARNER_LOG_FILE").is_none()
             && let Ok(log) = log_file(&home_dir.join("logs"))
         {
@@ -2744,32 +2757,6 @@ pub(crate) fn apply_execute_env(series_s: bool) {
             // SAFETY: as above.
             unsafe {
                 std::env::set_var("DARNER_MENU_FILE", &menu_file);
-            }
-        }
-    }
-    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
-    if let Some(dir) = streamline_dir(&here) {
-        // SAFETY: as above.
-        unsafe {
-            if std::env::var_os("DARNER_STREAMLINE_DIR").is_none() {
-                std::env::set_var("DARNER_STREAMLINE_DIR", &dir);
-            }
-            if std::env::var_os("DARNER_DLSS").is_none() {
-                std::env::set_var("DARNER_DLSS", "1");
-                if std::env::var_os("DARNER_DLSS_MODE").is_none() {
-                    std::env::set_var("DARNER_DLSS_MODE", if series_s { "performance" } else { "quality" });
-                }
-            }
-        }
-    }
-    if !series_s {
-        // SAFETY: as above.
-        unsafe {
-            if std::env::var_os("DARNER_NATIVE_1440P").is_none()
-                && std::env::var_os("DARNER_RENDER_1080P").is_none()
-                && std::env::var_os("DARNER_NATIVE_SIZE").is_none()
-            {
-                std::env::set_var("DARNER_NATIVE_1440P", "1");
             }
         }
     }
